@@ -132,6 +132,7 @@ return function(context)
     slider(defense,"DribbleRange","Dribble range",5,25)
     local keeper=combat:Section({Name="Goalkeeper",Side=2})
     toggle(keeper,"AutoGoalkeeper","Enabled")
+    toggle(keeper,"KeeperAntiRedirect","Anti redirect")
     toggle(keeper,"KeeperAutoPosition","Auto position")
     slider(keeper,"KeeperArcDepth","Position depth",2,10,.5)
     toggle(keeper,"KeeperAutoTackle","Auto tackle")
@@ -591,6 +592,7 @@ local state = {
     Version = "1.0.0",
 }
 local config = {
+    KeeperAntiRedirect=true,
     SpeedBoost=false,SpeedMultiplier=1.3,AntiRagdoll=false,MagnetCooldown=.7,ShotMargin=2.5,
     PlayerNames=false,PlayerHealth=false,PlayerDistance=false,PlayerSkeletons=false,SkeletonThickness=1.2,
     PlayerGlow=false,PlayerShader=false,ChamsMaterial="Neon",ChamsTransparency=.25,
@@ -678,6 +680,7 @@ local modules = {
     KickPowerups = module("Modules.Actions.KickPowerups"),
     Throw = module("Modules.Actions.Throw"),
     Carry = module("Modules.Ball.Carry"),
+    Receiving = module("Modules.Ball.Receiving"),
     ActorTeams = module("Client.Gameplay.ActorTeams"),
     Practice = module("Client.Gameplay.PracticeSession"),
     PracticeBoundary = module("Modules.Gameplay.PracticeBoundaryWorld"),
@@ -1102,23 +1105,7 @@ local function enemy_near(position, distance)
 end
 
 local function dribble_tap()
-    if not state.MobileDribbleBegin and debug.getupvalues then
-        local ok,callbacks=pcall(debug.getupvalues,modules.Mobile.Start)
-        if ok and type(callbacks)=="table" then
-            for _,callback in callbacks do
-                if type(callback)=="function" then
-                    local name=debug.info(callback,"n")
-                    if name=="handleMobileActionBegan" then state.MobileDribbleBegin=callback end
-                    if name=="handleMobileActionEnded" then state.MobileDribbleEnd=callback end
-                end
-            end
-        end
-    end
-    if state.MobileDribbleBegin and state.MobileDribbleEnd then
-        local ok=pcall(state.MobileDribbleBegin,"Dribble")
-        pcall(state.MobileDribbleEnd,"Dribble",false)
-        return ok and modules.Dodge.IsDribbling()
-    end
+    if not owns_ball()or modules.Dodge.IsDribbling()or modules.Controls.IsOnCooldown("Dribble")then return false end
     local input=modules.Controls.CreateInput("Dribble")
     if not input then return false end
     local ok=pcall(modules.Dodge.HandleInputBegan,input,false)
@@ -1166,10 +1153,8 @@ local function dribble_threat(root,enemy,now)
     local horizontal=Vector3.new(delta.X,0,delta.Z)
     local distance=horizontal.Magnitude
     if distance>config.DribbleRange or distance<.01 then return false end
-    local ping=0
-    local ok_ping,value=pcall(local_player.GetNetworkPing,local_player)
-    if ok_ping and type(value)=="number" then ping=math.clamp(value,0,.5) end
-    local lead=math.clamp(ping+.12,.08,.45)
+    local ping=state.DribblePing or 0
+    local lead=math.clamp(ping+.12,.08,.35)
     if type(until_time)=="number" then
         local constants=slide.Constants
         local elapsed=math.max(0,workspace:GetServerTimeNow()-until_time+constants.TotalMotionSeconds)
@@ -1203,31 +1188,66 @@ local function dribble_step(root)
     local now=os.clock()
     if state.LateCancelPending then return end
     if now<(state.NextDribbleAt or 0) or modules.Dodge.IsDribbling() then return end
-    if now>=(state.NextDribbleScanAt or 0) then
-        state.NextDribbleScanAt=now+.15
-        local seen={}
-        for _,enemy in ipairs(state.Actors)do
-            seen[enemy.Character]=true
-            if not enemy.Friendly and enemy.Root.Parent then
-                state.DribbleProbe.Character=enemy.Character
-                if modules.SlideTackle.GetSlidingUntil(enemy.Character) or modules.ActionCharge.IsCharging(state.DribbleProbe) then
-                    state.DribbleThreats[enemy.Character]=true
-                end
-            end
-        end
-        for model in state.DribbleThreats do
-            if not seen[model] or not model.Parent then state.DribbleThreats[model]=nil end
-        end
+    if now>=(state.NextDribblePingAt or 0)then
+        state.NextDribblePingAt=now+.5
+        local ok,ping=pcall(local_player.GetNetworkPing,local_player)
+        state.DribblePing=ok and type(ping)=="number"and math.clamp(ping,0,.3)or 0
     end
     for _,enemy in ipairs(state.Actors)do
-        if state.DribbleThreats[enemy.Character] and dribble_threat(root,enemy,now) then
+        if not enemy.Friendly and enemy.Root.Parent
+            and(enemy.Root.Position-root.Position).Magnitude<=config.DribbleRange+3
+            and dribble_threat(root,enemy,now)then
             state.AutomaticDribble=true
-            local started=dribble_tap()
+            local ok,started=pcall(dribble_tap)
             state.AutomaticDribble=false
-            state.NextDribbleAt=now+(started and modules.DodgeAction.Constants.RepeatDelaySeconds or .12)
+            if not ok then state.Errors["auto dribble"]=tostring(started)end
+            if ok and started then
+                state.NextDribbleAt=now+modules.DodgeAction.Constants.RepeatDelaySeconds
+                state.ShotInput=nil state.AutoShot=false state.FullChargeAt=nil
+                state.PassInput=nil state.PassTarget=nil state.PassPoint=nil
+                state.FeintActive=false state.FeintCommitted=false
+                state.CommittedShotAt=nil state.CommittedShotVelocity=nil
+            else
+                state.NextDribbleAt=now+.04
+            end
             return
         end
     end
+end
+
+local function tackle_intercept(root,enemy)
+    if not enemy or enemy.Friendly or not enemy.Root.Parent or not enemy.Character.Parent
+        or enemy.Character:GetAttribute("Ragdolled")or enemy.Character:GetAttribute("Dribbling")then return nil end
+    local range=is_goalkeeper()and config.KeeperTackleRange or config.TackleRange
+    if(enemy.Root.Position-root.Position).Magnitude>range then return nil end
+    local slide=modules.SlideTackle
+    local constants=slide.Constants
+    local first=constants.HitboxDelaySeconds
+    local last=first+constants.HitboxSeconds
+    local velocity=enemy.Root.AssemblyLinearVelocity
+    if velocity.Magnitude>45 then velocity=velocity.Unit*45 end
+    local ping=state.DribblePing or 0
+    local position=enemy.Root.Position+velocity*math.min(ping,.15)
+    local best,bestTime
+    for _,lead in {first,(first+last)*.5,last}do
+        local direction=flat(position+velocity*lead-root.Position)
+        if direction then
+            local frame={CFrame=CFrame.lookAt(root.Position,root.Position+direction)}
+            local previous=position+velocity*first-direction*slide.GetTravel(first,local_player.Character)
+            for i=1,8 do
+                local t=first+(last-first)*i/8
+                local point=position+velocity*t-direction*slide.GetTravel(t,local_player.Character)
+                local alpha=modules.Hitboxes.GetSegmentEnterAlpha(frame,modules.Hitboxes.SlideTackle,previous,point)
+                if alpha then
+                    local time=t-(last-first)/8*(1-alpha)
+                    if not bestTime or time<bestTime then best,bestTime=direction,time end
+                    break
+                end
+                previous=point
+            end
+        end
+    end
+    return best,bestTime
 end
 
 local function item_target()
@@ -1288,7 +1308,7 @@ local function shot_curve(target,charge)
         and(target-cached.Target).Magnitude<.25 then return cached.Value end
     local tuning=modules.Physics.GetCharacterTuning(character)
     local damping=math.max(0,tuning.AirDamping or 0)
-    local constants=modules.KickCore.Constants
+    local constants=modules.Shoot.Constants.Kick or modules.KickCore.Constants
     local charge_constants=modules.KickPowerups.GetChargeConstants(character,constants)or constants
     local horizontal=modules.KickPowerups.GetVelocityMultipliers(power)
     local speeds=modules.Shoot.Constants.Shot
@@ -1341,36 +1361,76 @@ local function shot_curve(target,charge)
     elseif math.abs(fullSpin)<=.001 then high=0 end
     local amount=sign*(low+high)*.5
     if high==1 and low==0 then amount=sign end
+    if config.CurveSide=="Auto"then
+        local depth=math.abs((origin-mouth.PlanePosition):Dot(mouth.Forward))
+        amount*=math.clamp((depth-8)/32,0,1)^2
+    end
     state.AdaptiveCurve={At=clock,Origin=origin,Target=target,Charge=charge,Power=power,Side=config.CurveSide,Value=amount}
     return amount
 end
 
 local feint_random=Random.new()
-
+local feint_patterns={
+    {Vector2.new(-1,0),Vector2.new(.7,.12),Vector2.zero},
+    {Vector2.new(1,.1),Vector2.new(-.6,-.12),Vector2.zero},
+    {Vector2.new(-.8,0),Vector2.new(.65,.1),Vector2.new(-.35,0),Vector2.zero},
+    {Vector2.new(.1,.8),Vector2.new(-.15,-.5),Vector2.zero},
+    {Vector2.new(-.7,.6),Vector2.new(.55,-.4),Vector2.zero},
+    {Vector2.new(.7,-.45),Vector2.new(.25,.55),Vector2.new(-.4,.15),Vector2.zero},
+    {Vector2.new(-.25,-.6),Vector2.new(.6,.4),Vector2.new(.15,-.2),Vector2.zero}}
 local function begin_shot_feint()
     state.FeintCommitted=false
-    state.FeintActive=config.FeintShot and within_shoot_range() and feint_random:NextNumber()<math.clamp(config.FeintChance,0,100)/100
-    state.FeintSide=state.FeintActive and (feint_random:NextInteger(0,1)==0 and -1 or 1) or nil
+    state.FeintActive=config.FeintShot and within_shoot_range()and feint_random:NextNumber()<math.clamp(config.FeintChance,0,100)/100
     state.FeintRealTarget=state.FeintActive and state.ShotTarget or nil
+    state.FeintStartedAt=os.clock()
+    state.FeintPath=nil
+    if state.FeintActive then
+        local index=feint_random:NextInteger(1,#feint_patterns-(state.LastFeintPattern and 1 or 0))
+        if state.LastFeintPattern and index>=state.LastFeintPattern then index+=1 end
+        state.LastFeintPattern=index
+        local path={}
+        local mirror=feint_random:NextInteger(0,1)==0 and -1 or 1
+        local stretch=feint_random:NextNumber(.6,1)
+        local height=feint_random:NextNumber(.5,1)
+        local clock=0
+        for i,point in feint_patterns[index]do
+            local offset=i==#feint_patterns[index]and Vector2.zero or Vector2.new(
+                point.X*mirror*stretch+feint_random:NextNumber(-.07,.07),point.Y*height+feint_random:NextNumber(-.06,.06))
+            path[#path+1]={Offset=offset,At=clock}
+            clock+=feint_random:NextNumber(.7,1.3)
+        end
+        local maximum=path[#path].At
+        for _,point in path do point.At=point.At/maximum end
+        state.FeintPath=path
+        state.FeintDuration=math.max(.08,(modules.KickCore.Constants.MaximumChargeSeconds-
+            (modules.KickCore.Constants.AimLockSeconds or .1))*feint_random:NextNumber(.86,.97))
+    end
     state.ShotSolution=nil
 end
-
 local function shot_target()
     if state.VolleyTarget then return state.VolleyTarget end
-    if not within_shoot_range() then return nil end
+    if not within_shoot_range()then return nil end
     if state.FlickVolley and state.FlickShotTarget then return state.FlickShotTarget end
+    if state.LockedShotTarget then return state.LockedShotTarget end
     if not config.FeintShot or not state.FeintActive then return state.ShotTarget end
     local goal=state.TargetGoal or goal_for(false)
     local mouth=goal and get_mouth(goal)
     if not mouth then return state.ShotTarget end
     local real=safe_shot_target(state.FeintRealTarget or state.ShotTarget or mouth.PlanePosition,mouth)
-    if state.FeintCommitted then return real end
-    local lateral=(real-mouth.PlanePosition):Dot(mouth.Lateral)
-    local side=lateral>=0 and -1 or 1
+    local path=state.FeintPath
+    if state.FeintCommitted or not path then return real end
+    local progress=math.clamp((os.clock()-(state.FeintStartedAt or 0))/(state.FeintDuration or .25),0,1)
+    if progress>=1 then return real end
+    local a,b=path[1],path[#path]
+    for i=2,#path do if progress<=path[i].At then a,b=path[i-1],path[i]break end end
+    local alpha=math.clamp((progress-a.At)/math.max(.001,b.At-a.At),0,1)
+    alpha=alpha*alpha*(3-2*alpha)
+    local offset=a.Offset:Lerp(b.Offset,alpha)
     local width=math.max(0,mouth.HalfWidth-shot_clearance())
-    local position=mouth.PlanePosition+mouth.Lateral*side*math.max(width*.7,math.abs(lateral)*.7)
-    return safe_shot_target(Vector3.new(position.X,real.Y,position.Z),mouth)
+    local height=math.max(0,(mouth.TopY-mouth.BottomY)*.35)
+    return safe_shot_target(real+mouth.Lateral*offset.X*width*.75+Vector3.yAxis*offset.Y*height,mouth)
 end
+
 local function begin_shot_flick()
     state.FlickAttemptAt=os.clock()
     if not config.FlickShot or state.FlickVolley or not can_act() or not owns_ball()or is_goalkeeper()or not within_shoot_range()then return false end
@@ -1396,10 +1456,32 @@ local function begin_shot_flick()
     return true
 end
 
-local raw_velocity=modules.Shoot.GetVelocity
+local raw_velocity_native=modules.Shoot.GetVelocity
+local function shot_boundary()
+    local ok,boundary=pcall(modules.ChargePreview.GetChargeBoundaryWorld,local_player)
+    if ok and boundary then return boundary end
+    local _,fallback=modules.Renderer.GetAuthoritativeMovementState()
+    return fallback
+end
+local function raw_velocity(character,...)
+    local args=table.pack(...)
+    if character==local_player.Character then
+        local boundary=args[10]or shot_boundary()
+        if boundary then
+            args[10]=boundary args.n=math.max(args.n,10)
+            if typeof(args[3])=="Vector3"then args[3]=modules.Physics.GetContainedGroundPosition(args[3],modules.Physics.BallRadius,boundary)end
+        end
+    end
+    return raw_velocity_native(character,table.unpack(args,1,args.n))
+end
 local function launch_position(pass_type,aim,charge)
     local character=local_player.Character
-    if character then return modules.Carry.GetLaunchPosition(character,pass_type,aim,false,charge)end
+    if character then
+        local position=modules.Carry.GetLaunchPosition(character,pass_type,aim,false,charge)
+        local boundary=shot_boundary()
+        if position and boundary then return modules.Physics.GetContainedGroundPosition(position,modules.Physics.BallRadius,boundary)end
+        return position
+    end
 end
 
 local raw_spin=modules.Shoot.GetSpin
@@ -1448,7 +1530,8 @@ local function pivot_solve_once(target,charge,initial_aim,goal,mouth,requested)
     if not ok_reported or typeof(reported)~="Vector3" then reported=Vector3.zero end
     local multiplier=powerups.GetMultiplier(character)
     local horizontal,vertical=powerups.GetVelocityMultipliers(multiplier)
-    local charge_constants=powerups.GetChargeConstants(character,core.Constants) or core.Constants
+    local native_constants=shoot.Constants.Kick or core.Constants
+    local charge_constants=powerups.GetChargeConstants(character,native_constants) or native_constants
     local scaled=shoot.GetPowerScaledCurve(1,charge,character)
     local move_spin=core.GetSideSpin(character,reported) or 0
     local curved_spin=(core.GetSideSpin(character,reported,scaled) or 0)-move_spin
@@ -1459,13 +1542,13 @@ local function pivot_solve_once(target,charge,initial_aim,goal,mouth,requested)
     local gravity=math.abs(tuning.Gravity.Y)
     local damping=tuning.AirDamping or .5
     local shot=shoot.Constants.Shot
-    local solve_speed=core.GetChargedSpeed(shot.MinimumSpeed,shot.MaximumSpeed,core.Constants.MaximumChargeSeconds,core.Constants,core.LaunchKinds and core.LaunchKinds.Kick,character)
+    local solve_speed=core.GetChargedSpeed(shot.MinimumSpeed,shot.MaximumSpeed,native_constants.MaximumChargeSeconds,native_constants,core.LaunchKinds and core.LaunchKinds.Kick,character)
     local speed=core.GetChargedSpeed(shot.MinimumSpeed,shot.MaximumSpeed,charge,charge_constants,core.LaunchKinds and core.LaunchKinds.Kick,character)
     local inherited=core.GetInheritedVelocity(character,reported)
     local maximum_tangent=math.tan(math.rad(shot.MaximumLaunchAngleDegrees))*horizontal/vertical
     local base=flat(wanted-origin)
     if not base then return nil end
-    local _,boundary=modules.Renderer.GetAuthoritativeMovementState()
+    local boundary=shot_boundary()
     local lobby=workspace:FindFirstChild("Lobby")
     if lobby and goal:IsDescendantOf(lobby) then boundary=modules.PracticeBoundary.GetIfReady() or boundary end
     local function ray_for(direction,tangent)
@@ -1485,7 +1568,7 @@ local function pivot_solve_once(target,charge,initial_aim,goal,mouth,requested)
         local peak=slope((low+high)*.5)
         if peak==-math.huge then return nil end
         local ray=(direction+Vector3.new(0,peak,0)).Unit
-        return {Origin=eye,Direction=ray,CameraCFrame=CFrame.lookAt(eye,eye+ray),IsAirborne=airborne,TargetPosition=target}
+        return {Origin=eye,Direction=ray,CameraCFrame=CFrame.lookAt(eye,eye+ray),IsAirborne=airborne}
     end
     local radius=physics.BallRadius
     local best_fallback
@@ -1579,10 +1662,17 @@ local function pivot_solve(target,charge,initial_aim,goal,mouth)
         if ok and aim then return aim,velocity,origin,direction,applied end
         if not ok then state.Errors["pivot shot"]=tostring(aim) end
     end
+    if config.CurveSide=="Auto"then
+        local center=mouth.PlanePosition
+        local fallback=Vector3.new(center.X,math.clamp(target.Y,mouth.BottomY+shot_clearance(),
+            mouth.BottomY+(mouth.TopY-mouth.BottomY)*.45),center.Z)
+        local ok,aim,velocity,origin,direction,applied=pcall(pivot_solve_once,fallback,charge,initial_aim,goal,mouth,0)
+        if ok and aim then return aim,velocity,origin,direction,applied end
+    end
     return nil
 end
 
-local function predict_shot_crossing(origin,velocity,charge,goal)
+local function predict_shot_crossing(origin,velocity,charge,goal,applied_curve)
     local _,boundary=modules.Renderer.GetAuthoritativeMovementState()
     local lobby=workspace:FindFirstChild("Lobby")
     if goal and lobby and goal:IsDescendantOf(lobby)then
@@ -1590,7 +1680,7 @@ local function predict_shot_crossing(origin,velocity,charge,goal)
     end
     if not boundary or not goal then return nil end
     local now=modules.Clock.GetSmoothedServerTime()
-    local spin=modules.Shoot.GetSpin(local_player.Character,velocity,nil,shot_curve(),charge)
+    local spin=raw_spin(local_player.Character,velocity,nil,applied_curve==nil and shot_curve(nil,charge)or applied_curve,charge)
     local ball=modules.Physics.NewState(origin,velocity,modules.Physics.BallRadius,now,spin)
     ball.LastKickerUserId=local_player.UserId
     return modules.Physics.GetFirstBoxEntry(ball,boundary,goal,now,6,false)
@@ -1599,7 +1689,7 @@ end
 local function solve_shot(target,charge,is_throw,initial_aim,post_retry)
     local character=local_player.Character
     if not character or not target then return nil end
-    local goal = not is_throw and (state.VolleyGoal or (state.FlickVolley and state.FlickGoal) or state.TargetGoal or goal_for(false)) or nil
+    local goal = not is_throw and (state.LockedShotGoal or state.VolleyGoal or (state.FlickVolley and state.FlickGoal) or state.TargetGoal or goal_for(false)) or nil
     local mouth = goal and get_mouth(goal)
     if mouth then target = safe_shot_target(target, mouth) end
     local constants=is_throw and modules.Throw.Constants or nil
@@ -1609,7 +1699,7 @@ local function solve_shot(target,charge,is_throw,initial_aim,post_retry)
     local characterVelocity=modules.CharacterMotion.GetVelocity(character)
     local curve_key=shot_curve(target,charge)
     local cached=state.ShotSolution
-    if cached and cached.Character==character and cached.IsThrow==is_throw and cached.Curve==curve_key and now-cached.At<(mobile_device and .065 or .035)
+    if cached and cached.Goal==goal and cached.Character==character and cached.IsThrow==is_throw and cached.Curve==curve_key and now-cached.At<(mobile_device and .065 or .035)
         and math.abs(cached.Charge-charge)<.001 and(cached.Target-target).Magnitude<.02
         and position and(position-cached.Position).Magnitude<(mobile_device and .12 or .04)
         and(characterVelocity-cached.CharacterVelocity).Magnitude<(mobile_device and .25 or .1)then
@@ -1620,10 +1710,10 @@ local function solve_shot(target,charge,is_throw,initial_aim,post_retry)
         if pivot_aim then
             if config.ShotPreview and state.TargetGoal and now-(state.ShotPredictionAt or 0)>.12 then
                 state.ShotPredictionAt=now
-                state.ShotCrossing=predict_shot_crossing(pivot_origin,pivot_velocity,charge,state.TargetGoal)
+                state.ShotCrossing=predict_shot_crossing(pivot_origin,pivot_velocity,charge,state.TargetGoal,pivot_curve)
             end
             if position then
-                state.ShotSolution={Character=character,IsThrow=false,Curve=curve_key,AppliedCurve=pivot_curve,At=now,Charge=charge,Target=target,Position=position,
+                state.ShotSolution={Goal=goal,Character=character,IsThrow=false,Curve=curve_key,AppliedCurve=pivot_curve,At=now,Charge=charge,Target=target,Position=position,
                     CharacterVelocity=characterVelocity,Aim=table.clone(pivot_aim),Velocity=pivot_velocity,Origin=pivot_origin,Direction=pivot_direction}
             end
             return pivot_aim,pivot_velocity,pivot_origin,pivot_direction,pivot_curve
@@ -1635,7 +1725,7 @@ local function solve_shot(target,charge,is_throw,initial_aim,post_retry)
     local horizontal,vertical=modules.KickPowerups.GetVelocityMultipliers(modules.KickPowerups.GetMultiplier(character))
     local direction=flat(target-origin)
     if not direction then return nil end
-    local aim={Origin=origin,Direction=direction,CameraCFrame=CFrame.lookAt(origin,origin+direction),IsAirborne=false,TargetPosition=target}
+    local aim={Origin=origin,Direction=direction,CameraCFrame=CFrame.lookAt(origin,origin+direction),IsAirborne=false}
     local inherited=modules.KickCore.GetInheritedVelocity(character,nil)
     inherited=direction*inherited:Dot(direction)
     local velocity
@@ -1668,7 +1758,7 @@ local function solve_shot(target,charge,is_throw,initial_aim,post_retry)
         aim.Direction=Vector3.new(math.cos(yaw)*math.cos(pitch),math.sin(pitch),math.sin(yaw)*math.cos(pitch))
         aim.CameraCFrame=CFrame.lookAt(origin,origin+aim.Direction)
     end
-    velocity=raw_velocity(character,charge,aim,origin,horizontal,vertical,nil,constants,direction,target,nil,nil,not is_throw and shot_curve() or nil)
+    velocity=raw_velocity(character,charge,aim,origin,horizontal,vertical,nil,constants,direction,target,nil,nil,not is_throw and curve_key or nil)
     if mouth and (target - origin).Magnitude <= 400 then
         local _, boundary = modules.Renderer.GetAuthoritativeMovementState()
         local lobby = workspace:FindFirstChild("Lobby")
@@ -1677,7 +1767,7 @@ local function solve_shot(target,charge,is_throw,initial_aim,post_retry)
             local flight_world = table.clone(boundary)
             flight_world.Solids = {}
             flight_world.GroundSolids = {}
-            local curve = shot_curve()
+            local curve = curve_key
             local function evaluate(yaw, pitch)
                 local ray = table.clone(aim)
                 ray.Direction = Vector3.new(math.cos(yaw) * math.cos(pitch), math.sin(pitch), math.sin(yaw) * math.cos(pitch))
@@ -1769,14 +1859,14 @@ local function solve_shot(target,charge,is_throw,initial_aim,post_retry)
     end
     if config.ShotPreview and not is_throw and state.TargetGoal and now-(state.ShotPredictionAt or 0)>.12 then
         state.ShotPredictionAt=now
-        local crossing=predict_shot_crossing(origin,velocity,charge,state.TargetGoal)
+        local crossing=predict_shot_crossing(origin,velocity,charge,state.TargetGoal,curve_key)
         state.ShotCrossing=crossing
     end
     if position then
-        state.ShotSolution={Character=character,IsThrow=is_throw,Curve=shot_curve(),At=now,Charge=charge,Target=target,Position=position,
-            CharacterVelocity=characterVelocity,Aim=table.clone(aim),Velocity=velocity,Origin=origin,Direction=direction,AppliedCurve=shot_curve()}
+        state.ShotSolution={Goal=goal,Character=character,IsThrow=is_throw,Curve=curve_key,At=now,Charge=charge,Target=target,Position=position,
+            CharacterVelocity=characterVelocity,Aim=table.clone(aim),Velocity=velocity,Origin=origin,Direction=direction,AppliedCurve=curve_key}
     end
-    return aim,velocity,origin,direction,shot_curve()
+    return aim,velocity,origin,direction,curve_key
 end
 
 local function keeper_save_miss(ball,boundary,keeper,entry,entered_at,now)
@@ -2030,7 +2120,7 @@ local function rewrite_command(command)
         if ray then
             command.AimDirection = ray
             command.KickDirection = direction
-            command.TargetPosition = ray.TargetPosition
+            command.TargetPosition = nil
             command.Curve = applied_curve
             state.CommittedShotCurve=applied_curve
             state.CommittedShotVelocity=solved_velocity
@@ -2150,7 +2240,7 @@ local function install_hooks()
                     local target = shot_target()
                     local aim, _, _, direction, applied_curve = solve_shot(target, args[1], false, args[2])
                     if aim then
-                        args[2] = aim args[8] = direction args[9] = aim.TargetPosition args[12] = applied_curve args.n = math.max(args.n, 12)
+                        args[2] = aim args[8] = direction args[9] = nil args[12] = applied_curve args.n = math.max(args.n, 12)
                     end
                 end
             end
@@ -2192,12 +2282,26 @@ local function install_hooks()
             end
         end)
     end
+    patch(modules.Protocol,"Cancel",function(original)
+        return function(command,...)
+            state.LockedShotTarget=nil state.LockedShotGoal=nil state.ShotSolution=nil
+            return original(command,...)
+        end
+    end)
     for _, name in {"Start", "Update", "Release", "Send", "LockAim"} do
         patch(modules.Protocol, name, function(original)
             return function(command, ...)
                 if type(command)=="table" and command.PassType=="Shot" then
-                    if name=="Start" and not state.MagnetSteal then begin_shot_feint() end
-                    if name=="LockAim" or name=="Release" then state.FeintCommitted=true state.ShotSolution=nil end
+                    if name=="Start" and not state.MagnetSteal then
+                        state.LockedShotTarget=nil state.LockedShotGoal=nil
+                        begin_shot_feint()
+                    end
+                    if name=="LockAim" or name=="Release" then
+                        state.FeintCommitted=true state.ShotSolution=nil
+                        if not state.LockedShotTarget then
+                            state.LockedShotTarget=shot_target() state.LockedShotGoal=state.TargetGoal
+                        end
+                    end
                 end
                 guarded("command aim", rewrite_command, command)
                 if name=="Release"and type(command)=="table"and command.PassType=="Shot"then
@@ -2210,6 +2314,7 @@ local function install_hooks()
                     state.VolleyTarget=nil state.VolleyGoal=nil
                     state.ShotStartedWithBall=nil
                     state.NativeCurve=nil
+                    state.LockedShotTarget=nil state.LockedShotGoal=nil
                 end
                 return table.unpack(result,1,result.n)
             end
@@ -2288,13 +2393,14 @@ local function install_hooks()
     patch(modules.Tackle, "HandleInputBegan", function(original)
         return function(input, processed)
             local root = local_root()
-            if (config.TackleAimbot or (config.KeeperAutoTackle and is_goalkeeper())) and root and not processed and modules.Controls.IsInput("Tackle", input) then
+            if (state.AutomaticTackleDirection or config.TackleAimbot or (config.KeeperAutoTackle and is_goalkeeper())) and root and not processed and modules.Controls.IsInput("Tackle", input) then
                 local owner = modules.Renderer.GetOwnedUserId()
                 local enemy = enemy_near(root.Position, config.TackleRange + 8)
                 for _, actor in state.Actors do
                     if actor.UserId == owner and not actor.Friendly then enemy = actor break end
                 end
-                state.TackleDirection = enemy and flat(enemy.Root.Position + enemy.Root.AssemblyLinearVelocity * 0.1 - root.Position)
+                state.TackleDirection = state.AutomaticTackleDirection or tackle_intercept(root,enemy)
+                    or(enemy and flat(enemy.Root.Position+enemy.Root.AssemblyLinearVelocity*.1-root.Position))
             end
             local result = table.pack(pcall(original, input, processed))
             state.TackleDirection = nil
@@ -2817,6 +2923,54 @@ local function keeper_position_step(root,goal,mouth,carrier)
     return true
 end
 
+local function likely_redirect_receiver(current,boundary,crossing,now)
+    if not config.KeeperAntiRedirect then return nil end
+    local kicker=current.LastKickerUserId or state.LastBallCarrier
+    local horizon=math.min(.9,crossing.Time-now-.07)
+    if horizon<=.03 then return nil end
+    local cached=state.RedirectPrediction
+    if cached and now-cached.At<.07 and cached.Kicker==kicker
+        and(current.Velocity-cached.Velocity).Magnitude<8 and(current.Position-cached.Position).Magnitude<3 then
+        return cached.Receiver
+    end
+    local receivers={}
+    for _,actor in state.Actors do
+        if not actor.Friendly and not actor.Keeper and actor.UserId~=kicker and actor.Root.Parent
+            and actor.Character.Parent and not actor.Character:GetAttribute("Ragdolled")then
+            local distance=(actor.Root.Position-current.Position).Magnitude
+            if distance>2 and distance<current.Velocity.Magnitude*horizon+8 then receivers[#receivers+1]={Actor=actor,Hitbox=modules.Receiving.GetReceiveHitbox(actor.Character)} end
+        end
+    end
+    local found
+    if #receivers>0 then
+        local previous=current.Position
+        local step=horizon/(mobile_device and 10 or 14)
+        for i=1,mobile_device and 10 or 14 do
+            local elapsed=i*step
+            local sample=modules.Physics.GetStateAtTime(current,now+elapsed,boundary)
+            if not sample then break end
+            local segment=sample.Position-previous
+            local firstAlpha
+            for _,receiver in receivers do
+                local actor=receiver.Actor
+                local velocity=actor.Root.AssemblyLinearVelocity
+                if velocity.Magnitude>35 then velocity=velocity.Unit*35 end
+                local before=previous-velocity*math.min(elapsed-step,.5)
+                local after=sample.Position-velocity*math.min(elapsed,.5)
+                local alpha=modules.Hitboxes.GetSegmentEnterAlpha(actor.Root,receiver.Hitbox,before,after)
+                if alpha and(not firstAlpha or alpha<firstAlpha)then
+                    firstAlpha=alpha
+                    found={UserId=actor.UserId,Time=now+elapsed-step+step*alpha,Position=previous+segment*alpha}
+                end
+            end
+            if found then break end
+            previous=sample.Position
+        end
+    end
+    state.RedirectPrediction={At=now,Kicker=kicker,Position=current.Position,Velocity=current.Velocity,Receiver=found}
+    return found
+end
+
 local function keeper_step()
     if not config.AutoGoalkeeper or not is_goalkeeper()or owns_ball()then return false end
     if modules.ClientShoot.IsCharging()or modules.Pass.IsCharging()or modules.Keeper.IsForcedClearActive()then return false end
@@ -2833,8 +2987,9 @@ local function keeper_step()
         state.KeeperCarrierSince=os.clock()
     end
     if carrier then state.Crossing=nil end
+    if carrier then state.LastBallCarrier=carrier end
     local contactDelay=(state.KeeperInterceptedAt and os.clock()-state.KeeperInterceptedAt<1)and 1 or .35
-    if config.KeeperDiveOnContact and carrier and os.clock()-(state.KeeperCarrierSince or 0)>=contactDelay
+    if config.KeeperDiveOnContact and not(config.KeeperAntiRedirect and state.RedirectReceiver==carrier)and carrier and os.clock()-(state.KeeperCarrierSince or 0)>=contactDelay
         and not modules.Dive.IsDiveConstraintActive(root)
         and not modules.Tackle.IsSlideTackling()then
         local zone=goal.Parent and goal.Parent:FindFirstChild("Goalkeeper")
@@ -2893,6 +3048,12 @@ local function keeper_step()
     if not ball_state or not boundary or modules.Renderer.GetOwnedUserId()then state.Crossing=nil return false end
     local current=modules.Physics.GetStateAtTime(ball_state,now,boundary)
     if not current or current.Velocity:Dot(mouth.Forward)>=-.1 then state.Crossing=nil return false end
+    local receiver=likely_redirect_receiver(current,boundary,crossing,now)
+    if receiver and receiver.Time<crossing.Time-.04 then
+        state.RedirectReceiver=receiver.UserId
+        return keeper_position_step(root,goal,mouth,nil)
+    end
+    state.RedirectReceiver=nil
     local position,time=crossing.Position,crossing.Time
     if os.clock()-(crossing.CalculatedAt or 0)>.06 then
         position,time=modules.Physics.GetFirstBoxEntry(current,boundary,crossing.Box,now,2.5,false)
@@ -3212,8 +3373,7 @@ local function automation_step()
                 end
             end
         end
-        if config.AutoDribble and not state.FlickPending and not is_goalkeeper()
-            and not modules.ClientShoot.IsCharging() and not modules.Pass.IsCharging()
+        if config.AutoDribble and not state.FlickPending
             and state.PossessionSince and os.clock()-state.PossessionSince>.04 then
             guarded("auto dribble",dribble_step,root)
         end
@@ -3277,15 +3437,21 @@ local function automation_step()
         end
         if ((config.AutoTackle and not is_goalkeeper()) or (config.KeeperAutoTackle and is_goalkeeper()))
             and not state.MagnetStealInput and os.clock()>=(state.MagnetStealCooldownUntil or 0)
-            and not modules.ClientShoot.IsCharging() and not modules.Pass.IsCharging() and not modules.Dive.IsDiveConstraintActive(root) and not modules.Tackle.IsSlideTackling() and ready("tackle", 0.25) then
+            and not modules.ClientShoot.IsCharging() and not modules.Pass.IsCharging() and not modules.Dive.IsDiveConstraintActive(root) and not modules.Tackle.IsSlideTackling() and not modules.Controls.IsOnCooldown("Tackle")and ready("tackle", .08) then
             local owner = modules.Renderer.GetOwnedUserId()
             local ball=modules.Renderer.GetPosition()
             if not (config.BallMagnet and not is_goalkeeper()and owner and ball
                 and(ball-root.Position).Magnitude<=config.MagnetRange)then
                 for _, actor in state.Actors do
-                    if actor.UserId == owner and not actor.Friendly and (actor.Root.Position - root.Position).Magnitude <= (is_goalkeeper() and config.KeeperTackleRange or config.TackleRange) then
-                        modules.Tackle.HandleInputBegan(modules.Controls.CreateInput("Tackle"), false)
-                        if modules.Tackle.IsSlideTackling() then  end
+                    if actor.UserId==owner and not actor.Friendly then
+                        local direction=tackle_intercept(root,actor)
+                        local input=direction and modules.Controls.CreateInput("Tackle")
+                        if input then
+                            state.AutomaticTackleDirection=direction
+                            local ok,err=pcall(modules.Tackle.HandleInputBegan,input,false)
+                            state.AutomaticTackleDirection=nil
+                            if not ok then state.Errors["auto tackle"]=tostring(err)end
+                        end
                         break
                     end
                 end
