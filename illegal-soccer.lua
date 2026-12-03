@@ -90,6 +90,7 @@ return function(context)
     slider(shots,"LateCancelMargin","Cancel safety (ms)",10,100,5)
     toggle(shots,"FeintShot","Feint shot")
     slider(shots,"FeintChance","Feint chance (%)",0,100)
+    slider(shots,"FeintTime","Feint duration",.6,1.6,.05)
     toggle(shots,"ShotPreview","Shot preview","ShotColor")
     local cancelShot
     cancelShot=shots:Toggle({Name="Cancel shot",Flag="IS_CancelShot",Default=false,Callback=function(value)
@@ -218,13 +219,7 @@ return function(context)
     toggle(hazards,"HazardESP","Hazard ESP","HazardColor")
     library:CreateSettingsPage(window)
     local settings=window.Pages[#window.Pages]:Section({Name="Session",Side=2})
-    local menuKey
-    menuKey=settings:Keybind({Name="Menu key",Flag="IS_MenuKey",Default=Enum.KeyCode.RightShift,
-        Mode="Toggle",Callback=function()
-            if not bindsReady then return end
-            local key=menuKey:Get()
-            if key and key~=tostring(Enum.KeyCode.Backspace) then library.MenuKeybind=key end
-        end})
+    settings:Label("Menu key: RightShift")
     settings:Button({Name="Disable all",Callback=function()
         for key,control in pairs(controls)do if typeof(config[key])=="boolean"then control:Set(false)end end
     end})
@@ -303,8 +298,7 @@ return function(context)
     window:Init()
     bindsReady=true
     if cancelShot.Value then cancelShot:Set(false)end
-    local restoredMenuKey=menuKey:Get()
-    if restoredMenuKey and restoredMenuKey~=tostring(Enum.KeyCode.Backspace) then library.MenuKeybind=restoredMenuKey end
+    library.MenuKeybind=tostring(Enum.KeyCode.RightShift)
     return {Library=library,Window=window,Controls=controls}
 end
 ]=],
@@ -604,7 +598,7 @@ local config = {
     SuperchargeRange = 400, VolleyShotRange = 400, ShotTypes = {"Ground"}, ShotBoost = false, ShotBoostMultiplier = 1.5,
     UnsavableShot = false, PerfectCharge = false, AutoPass = false, SafePass = false, PassClearance = 7,
     LateShotCancel=false,LateCancelMargin=30,
-    CurveShot = false, CurveSide = "Auto", FeintShot = false, FeintChance = 50, FlickShot = false, KeeperAutoTackle = false, KeeperTackleRange = 12,
+    CurveShot = false, CurveSide = "Auto", FeintShot = false, FeintChance = 50, FeintTime = 1, FlickShot = false, KeeperAutoTackle = false, KeeperTackleRange = 12,
     KeeperDiveOnContact = true, KeeperDiveRange = 10, KeeperAutoPosition = false, KeeperArcDepth = 6,
     AutoVolley = false, AutoVolleyRange = 80, TackleAimbot = false, AutoTackle = false,
     AutoBicycle = false, BicycleRange = 80, AutoFlick = false, AutoFlickRange = 10,
@@ -1363,7 +1357,7 @@ local function shot_curve(target,charge)
     if high==1 and low==0 then amount=sign end
     if config.CurveSide=="Auto"then
         local depth=math.abs((origin-mouth.PlanePosition):Dot(mouth.Forward))
-        amount*=math.clamp((depth-8)/32,0,1)^2
+        amount=math.clamp(amount,-.35,.35)*math.clamp((depth-8)/32,0,1)^2
     end
     state.AdaptiveCurve={At=clock,Origin=origin,Target=target,Charge=charge,Power=power,Side=config.CurveSide,Value=amount}
     return amount
@@ -1374,16 +1368,19 @@ local feint_patterns={
     {Vector2.new(-1,0),Vector2.new(.7,.12),Vector2.zero},
     {Vector2.new(1,.1),Vector2.new(-.6,-.12),Vector2.zero},
     {Vector2.new(-.8,0),Vector2.new(.65,.1),Vector2.new(-.35,0),Vector2.zero},
-    {Vector2.new(.1,.8),Vector2.new(-.15,-.5),Vector2.zero},
+    {Vector2.new(-.65,.8),Vector2.new(.65,-.5),Vector2.zero},
     {Vector2.new(-.7,.6),Vector2.new(.55,-.4),Vector2.zero},
     {Vector2.new(.7,-.45),Vector2.new(.25,.55),Vector2.new(-.4,.15),Vector2.zero},
     {Vector2.new(-.25,-.6),Vector2.new(.6,.4),Vector2.new(.15,-.2),Vector2.zero}}
 local function begin_shot_feint()
     state.FeintCommitted=false
-    state.FeintActive=config.FeintShot and within_shoot_range()and feint_random:NextNumber()<math.clamp(config.FeintChance,0,100)/100
-    state.FeintRealTarget=state.FeintActive and state.ShotTarget or nil
+    local prepared=state.FeintPrepared
+    if prepared==nil then prepared=feint_random:NextNumber()<math.clamp(config.FeintChance,0,100)/100 end
+    state.FeintPrepared=nil
+    state.FeintActive=config.FeintShot and within_shoot_range()and prepared==true
+    state.FeintRealTarget=state.FeintActive and(state.ShotTarget or select_shot())or nil
     state.FeintStartedAt=os.clock()
-    state.FeintPath=nil
+    state.FeintPath=nil state.FeintBaseAim=nil state.FeintBaseTarget=nil
     if state.FeintActive then
         local index=feint_random:NextInteger(1,#feint_patterns-(state.LastFeintPattern and 1 or 0))
         if state.LastFeintPattern and index>=state.LastFeintPattern then index+=1 end
@@ -1400,10 +1397,13 @@ local function begin_shot_feint()
             clock+=feint_random:NextNumber(.7,1.3)
         end
         local maximum=path[#path].At
-        for _,point in path do point.At=point.At/maximum end
+        for _,point in path do point.At=.18+.82*point.At/maximum end
+        table.insert(path,1,{Offset=path[1].Offset,At=0})
         state.FeintPath=path
-        state.FeintDuration=math.max(.08,(modules.KickCore.Constants.MaximumChargeSeconds-
-            (modules.KickCore.Constants.AimLockSeconds or .1))*feint_random:NextNumber(.86,.97))
+        state.FeintDuration=math.clamp(tonumber(config.FeintTime)or 1,.6,1.6)
+        state.FeintHoldUntil=state.FeintStartedAt+state.FeintDuration
+    else
+        state.FeintHoldUntil=nil
     end
     state.ShotSolution=nil
 end
@@ -1417,18 +1417,7 @@ local function shot_target()
     local mouth=goal and get_mouth(goal)
     if not mouth then return state.ShotTarget end
     local real=safe_shot_target(state.FeintRealTarget or state.ShotTarget or mouth.PlanePosition,mouth)
-    local path=state.FeintPath
-    if state.FeintCommitted or not path then return real end
-    local progress=math.clamp((os.clock()-(state.FeintStartedAt or 0))/(state.FeintDuration or .25),0,1)
-    if progress>=1 then return real end
-    local a,b=path[1],path[#path]
-    for i=2,#path do if progress<=path[i].At then a,b=path[i-1],path[i]break end end
-    local alpha=math.clamp((progress-a.At)/math.max(.001,b.At-a.At),0,1)
-    alpha=alpha*alpha*(3-2*alpha)
-    local offset=a.Offset:Lerp(b.Offset,alpha)
-    local width=math.max(0,mouth.HalfWidth-shot_clearance())
-    local height=math.max(0,(mouth.TopY-mouth.BottomY)*.35)
-    return safe_shot_target(real+mouth.Lateral*offset.X*width*.75+Vector3.yAxis*offset.Y*height,mouth)
+    return real
 end
 
 local function begin_shot_flick()
@@ -2014,8 +2003,35 @@ local function choose_shot(target,goal)
     return best
 end
 
+local function feint_aim(original)
+    if not config.FeintShot or not state.FeintActive or state.FeintCommitted or not state.FeintPath then return nil end
+    local target=state.FeintRealTarget or state.ShotTarget
+    if not target then return nil end
+    if not state.FeintBaseAim then
+        local aim=solve_shot(target,nil,false,original)
+        if not aim then return nil end
+        state.FeintBaseAim=table.clone(aim) state.FeintBaseTarget=target
+    end
+    local path=state.FeintPath
+    local progress=math.clamp((os.clock()-(state.FeintStartedAt or 0))/(state.FeintDuration or .25),0,1)
+    local a,b=path[1],path[#path]
+    for i=2,#path do if progress<=path[i].At then a,b=path[i-1],path[i]break end end
+    local alpha=math.clamp((progress-a.At)/math.max(.001,b.At-a.At),0,1)
+    alpha=alpha*alpha*(3-2*alpha)
+    local offset=a.Offset:Lerp(b.Offset,alpha)
+    if progress>=1 then offset=Vector2.zero end
+    local aim=state.FeintBaseAim
+    local frame=CFrame.lookAt(Vector3.zero,aim.Direction)*CFrame.Angles(math.rad(offset.Y*14),math.rad(offset.X*24),0)
+    local direction=frame.LookVector
+    return {Origin=aim.Origin,Direction=direction,CameraCFrame=CFrame.lookAt(aim.Origin,aim.Origin+direction),IsAirborne=aim.IsAirborne}
+end
+
 local function aim_payload(original)
     if not state.Alive or not can_act() then return original end
+    if not is_goalkeeper()and not state.MagnetSteal and(owns_ball()or modules.ClientShoot.IsCharging())then
+        local fake=feint_aim(original)
+        if fake then return fake end
+    end
     if state.MagnetSteal then
         local target=state.MagnetStealTarget or modules.Renderer.GetPosition()
         local origin=original and original.Origin or workspace.CurrentCamera.CFrame.Position
@@ -2070,7 +2086,7 @@ local function aim_payload(original)
         end
         return original
     end
-    if (shot_redirect_enabled() or config.UnsavableShot or state.FlickVolley or state.VolleyTarget or (config.FeintShot and state.FeintActive)) and shot_target() and not modules.Pass.IsCharging() and not is_goalkeeper()
+    if (shot_redirect_enabled() or config.CurveShot or config.UnsavableShot or state.FlickVolley or state.VolleyTarget or (config.FeintShot and state.FeintActive)) and shot_target() and not modules.Pass.IsCharging() and not is_goalkeeper()
         and(owns_ball()or modules.ClientShoot.IsCharging()or state.AutoShot or state.FlickVolley or state.VolleyTarget)then
         return solve_shot(shot_target(), nil, false, original) or original
     end
@@ -2114,8 +2130,16 @@ local function rewrite_command(command)
             end
         end
     end
-    if not is_goalkeeper() and command.PassType == "Shot" and shot_curve() then command.Curve = shot_curve() end
-    if not is_goalkeeper()and command.PassType == "Shot" and (shot_redirect_enabled() or config.UnsavableShot or state.FlickVolley or state.VolleyTarget or (config.FeintShot and state.FeintActive)) and shot_target() then
+    if not is_goalkeeper()and command.PassType=="Shot"then
+        local fake=feint_aim(command.AimDirection)
+        if fake then
+            command.AimDirection=fake command.KickDirection=flat(fake.Direction)
+            command.TargetPosition=nil command.Curve=0
+            return
+        end
+    end
+    if not is_goalkeeper()and command.PassType=="Shot"and config.CurveShot then command.Curve=0 end
+    if not is_goalkeeper()and command.PassType == "Shot" and (shot_redirect_enabled() or config.CurveShot or config.UnsavableShot or state.FlickVolley or state.VolleyTarget or (config.FeintShot and state.FeintActive)) and shot_target() then
         local ray, solved_velocity, _, direction, applied_curve = solve_shot(shot_target(), command.ChargeSeconds, false, command.AimDirection)
         if ray then
             command.AimDirection = ray
@@ -2162,6 +2186,7 @@ local lateCancel=(function()
         local constants=modules.KickCore.Constants
         local margin=math.max(math.clamp(config.LateCancelMargin or 30,10,100)/1000,math.min(lastFrame,.05))
         local remaining=math.max(0,constants.MaximumChargeSeconds*(1-progress)+(constants.FullChargeGraceSeconds or 0)-margin)
+        if state.FeintActive and state.FeintHoldUntil then remaining=math.max(remaining,state.FeintHoldUntil-os.clock()-margin)end
         pending={Input=input,Character=character,Generation=generation,Deadline=os.clock()+remaining}
         state.LateCancelPending=true
         return true
@@ -2212,6 +2237,57 @@ end)()
 
 
 local function install_hooks()
+    local chargeContext
+    if debug.getupvalues then
+        local ok,values=pcall(debug.getupvalues,modules.ClientShoot.UpdateChargePath)
+        if ok then
+            for _,value in values do
+                if type(value)=="table"and type(value.GetChargeVelocity)=="function"and type(value.GetChargeAimRay)=="function"then chargeContext=value break end
+            end
+        end
+    end
+    if chargeContext then
+        patch(chargeContext,"StartCharge",function(original)
+            return function(allow,maximum,bicycle,finish,input,headbutt,...)
+                state.FeintPrepared=nil state.FeintReleaseInput=nil state.FeintHoldUntil=nil
+                if config.FeintShot and not bicycle and not headbutt and not state.MagnetSteal and not state.FlickVolley
+                    and not is_goalkeeper()and owns_ball()and within_shoot_range()then
+                    state.FeintPrepared=feint_random:NextNumber()<math.clamp(config.FeintChance,0,100)/100
+                    if state.FeintPrepared then
+                        maximum=math.max(maximum or 0,math.clamp(tonumber(config.FeintTime)or 1,.6,1.6)+
+                            (modules.KickCore.Constants.AimLockSeconds or .1)+.08)
+                    end
+                end
+                local result=table.pack(original(allow,maximum,bicycle,finish,input,headbutt,...))
+                if not result[1]then state.FeintPrepared=nil state.FeintHoldUntil=nil end
+                return table.unpack(result,1,result.n)
+            end
+        end)
+        patch(chargeContext,"GetChargeAimRay",function(original)
+            return function(...)
+                local ray=original(...)
+                return feint_aim(ray)or ray
+            end
+        end)
+        patch(chargeContext,"GetChargeVelocity",function(original)
+            return function(origin,power,...)
+                if typeof(origin)=="Vector3"and not is_goalkeeper()then
+                    local fake=feint_aim(chargeContext.GetChargeAimRay())
+                    if fake then
+                        local character=local_player.Character
+                        local seconds=chargeContext.GetChargeSecondsFromPower(power or chargeContext.GetCurrentPower())
+                        local h,v=modules.KickPowerups.GetVelocityMultipliers(modules.KickPowerups.GetMultiplier(character))
+                        local velocity=raw_velocity(character,seconds,fake,origin,h,v,chargeContext.GetReportedVelocity(),nil,
+                            flat(fake.Direction),nil,shot_boundary(),nil,0)
+                        if velocity then return velocity,fake end
+                    end
+                end
+                return original(origin,power,...)
+            end
+        end)
+    else
+        state.Errors["feint controller"]="Native charge controller unavailable"
+    end
     patch(modules.GoalEffects,"Play",function(original)
         return function(name,position,goal_part)
             if config.GoalEffectChanger and config.GoalEffect~="Default"
@@ -2231,39 +2307,48 @@ local function install_hooks()
             return multiplier
         end
     end)
-    patch(modules.Shoot, "GetVelocity", function(original)
-        return function(character, ...)
-            local args = table.pack(...)
-            if character == local_player.Character and not state.MagnetSteal and not is_goalkeeper() and args[7] == nil then
-                if shot_curve() then args[12] = shot_curve() args.n = math.max(args.n, 12) end
-                if shot_redirect_enabled() or config.UnsavableShot or state.FlickVolley or state.VolleyTarget or (config.FeintShot and state.FeintActive and state.FeintCommitted) then
-                    local target = shot_target()
-                    local aim, _, _, direction, applied_curve = solve_shot(target, args[1], false, args[2])
+    local function remember_curve(character,args,velocity)
+        if character~=local_player.Character or typeof(velocity)~="Vector3"then return velocity end
+        local launches=state.LaunchCurves or {}
+        state.LaunchCurves=launches
+        launches[#launches+1]={Velocity=velocity,Charge=args[1],Curve=args[12],At=os.clock()}
+        if #launches>12 then table.remove(launches,1)end
+        return velocity
+    end
+    patch(modules.Shoot,"GetVelocity",function(original)
+        return function(character,...)
+            local args=table.pack(...)
+            if character==local_player.Character and not state.MagnetSteal and not is_goalkeeper()and args[7]==nil then
+                local fake=feint_aim(args[2])
+                if fake then
+                    args[2]=fake args[8]=flat(fake.Direction)args[9]=nil args[12]=0 args.n=math.max(args.n,12)
+                elseif shot_redirect_enabled()or config.CurveShot or config.UnsavableShot or state.FlickVolley or state.VolleyTarget
+                    or(config.FeintShot and state.FeintActive and state.FeintCommitted)then
+                    local aim,_,_,direction,curve=solve_shot(shot_target(),args[1],false,args[2])
                     if aim then
-                        args[2] = aim args[8] = direction args[9] = nil args[12] = applied_curve args.n = math.max(args.n, 12)
+                        args[2]=aim args[8]=direction args[9]=nil args[12]=curve args.n=math.max(args.n,12)
+                    elseif config.CurveShot then
+                        args[12]=0 args.n=math.max(args.n,12)
                     end
                 end
             end
-            return original(character, table.unpack(args, 1, args.n))
+            return remember_curve(character,args,original(character,table.unpack(args,1,args.n)))
         end
     end)
-    patch(modules.Shoot, "GetSpin", function(original)
-        return function(character, velocity, movement, curve, charge)
-            if character == local_player.Character and not state.MagnetSteal and not is_goalkeeper() and config.CurveShot then
-                local solved=state.ShotSolution
-                if solved and os.clock()-solved.At<.25 and typeof(velocity)=="Vector3"
-                    and(velocity-solved.Velocity).Magnitude<.5 and math.abs((charge or solved.Charge)-solved.Charge)<.005 then
-                    curve=solved.AppliedCurve
-                elseif state.CommittedShotCurve and os.clock()-(state.CommittedShotAt or 0)<.6 and not state.ShotProbeTarget
-                    and typeof(velocity)=="Vector3"and typeof(state.CommittedShotVelocity)=="Vector3"
-                    and(velocity-state.CommittedShotVelocity).Magnitude<.5
-                    and math.abs((charge or state.CommittedShotCharge or 0)-(state.CommittedShotCharge or 0))<.005 then
-                    curve=state.CommittedShotCurve
-                else
-                    curve=shot_curve(nil,charge)
+    patch(modules.Shoot,"GetSpin",function(original)
+        return function(character,velocity,movement,curve,charge)
+            if character==local_player.Character and typeof(velocity)=="Vector3"then
+                local launches=state.LaunchCurves or {}
+                for i=#launches,1,-1 do
+                    local launch=launches[i]
+                    if os.clock()-launch.At<.3 and(velocity-launch.Velocity).Magnitude<.1
+                        and math.abs((charge or launch.Charge or 0)-(launch.Charge or 0))<.001 then
+                        curve=launch.Curve
+                        break
+                    end
                 end
             end
-            return original(character, velocity, movement, curve, charge)
+            return original(character,velocity,movement,curve,charge)
         end
     end)
     patch(modules.Ragdoll,"SetEnabled",function(original)
@@ -2285,6 +2370,8 @@ local function install_hooks()
     patch(modules.Protocol,"Cancel",function(original)
         return function(command,...)
             state.LockedShotTarget=nil state.LockedShotGoal=nil state.ShotSolution=nil
+            state.FeintActive=false state.FeintCommitted=false state.FeintBaseAim=nil
+            state.FeintPrepared=nil state.FeintHoldUntil=nil state.FeintReleaseInput=nil
             return original(command,...)
         end
     end)
@@ -2315,6 +2402,7 @@ local function install_hooks()
                     state.ShotStartedWithBall=nil
                     state.NativeCurve=nil
                     state.LockedShotTarget=nil state.LockedShotGoal=nil
+                    state.FeintReleaseInput=nil state.FeintHoldUntil=nil
                 end
                 return table.unpack(result,1,result.n)
             end
@@ -2365,6 +2453,12 @@ local function install_hooks()
         return function(input, ...)
             if is_goalkeeper()then return original(input,...)end
             if modules.Controls.IsInput("Kick",input)and lateCancel.AutoQueue()then return true end
+            if modules.Controls.IsInput("Kick",input)and config.FeintShot and state.FeintActive
+                and not state.FeintCommitted and state.FeintHoldUntil and os.clock()<state.FeintHoldUntil
+                and modules.ClientShoot.IsCharging()then
+                state.FeintReleaseInput=input
+                return true
+            end
             if within_shoot_range() and (config.PerfectCharge or config.UnsavableShot) and not state.ReleasingPerfect and state.ShotInput == input and modules.ClientShoot.IsCharging() then
                 return true
             end
@@ -2923,22 +3017,30 @@ local function keeper_position_step(root,goal,mouth,carrier)
     return true
 end
 
-local function likely_redirect_receiver(current,boundary,crossing,now)
+local function likely_redirect_receiver(current,boundary,crossing,now,defendedGoal)
     if not config.KeeperAntiRedirect then return nil end
     local kicker=current.LastKickerUserId or state.LastBallCarrier
-    local horizon=math.min(.9,crossing.Time-now-.07)
-    if horizon<=.03 then return nil end
     local cached=state.RedirectPrediction
-    if cached and now-cached.At<.07 and cached.Kicker==kicker
+    local spin=current.Spin or Vector3.zero
+    if cached and now-cached.At<(cached.Receiver and .05 or .025)and cached.Kicker==kicker and cached.Goal==defendedGoal
+        and(spin-cached.Spin).Magnitude<1
         and(current.Velocity-cached.Velocity).Magnitude<8 and(current.Position-cached.Position).Magnitude<3 then
         return cached.Receiver
     end
+    local horizon=1.25
+    local goalAt
+    if defendedGoal then
+        local _,time=modules.Physics.GetFirstBoxEntry(current,boundary,defendedGoal,now,horizon,false)
+        goalAt=time
+    end
+    if goalAt then horizon=math.min(horizon,math.max(0,goalAt-now-.005))end
+    if horizon<=.005 then return nil end
     local receivers={}
     for _,actor in state.Actors do
-        if not actor.Friendly and not actor.Keeper and actor.UserId~=kicker and actor.Root.Parent
+        if not actor.Friendly and actor.UserId~=kicker and actor.Root.Parent
             and actor.Character.Parent and not actor.Character:GetAttribute("Ragdolled")then
             local distance=(actor.Root.Position-current.Position).Magnitude
-            if distance>2 and distance<current.Velocity.Magnitude*horizon+8 then receivers[#receivers+1]={Actor=actor,Hitbox=modules.Receiving.GetReceiveHitbox(actor.Character)} end
+            if distance<current.Velocity.Magnitude*horizon+8 then receivers[#receivers+1]={Actor=actor,Hitbox=modules.Receiving.GetReceiveHitbox(actor.Character)} end
         end
     end
     local found
@@ -2967,7 +3069,7 @@ local function likely_redirect_receiver(current,boundary,crossing,now)
             previous=sample.Position
         end
     end
-    state.RedirectPrediction={At=now,Kicker=kicker,Position=current.Position,Velocity=current.Velocity,Receiver=found}
+    state.RedirectPrediction={At=now,Kicker=kicker,Goal=defendedGoal,Spin=spin,Position=current.Position,Velocity=current.Velocity,Receiver=found}
     return found
 end
 
@@ -3048,8 +3150,8 @@ local function keeper_step()
     if not ball_state or not boundary or modules.Renderer.GetOwnedUserId()then state.Crossing=nil return false end
     local current=modules.Physics.GetStateAtTime(ball_state,now,boundary)
     if not current or current.Velocity:Dot(mouth.Forward)>=-.1 then state.Crossing=nil return false end
-    local receiver=likely_redirect_receiver(current,boundary,crossing,now)
-    if receiver and receiver.Time<crossing.Time-.04 then
+    local receiver=likely_redirect_receiver(current,boundary,crossing,now,goal)
+    if receiver then
         state.RedirectReceiver=receiver.UserId
         return keeper_position_step(root,goal,mouth,nil)
     end
@@ -3271,11 +3373,21 @@ local function automation_step()
         modules.Sprint.ToggleSprintButton()
         state.OwnedSprintToggle = true
     end
+    if state.FeintReleaseInput then
+        if not modules.ClientShoot.IsCharging()then state.FeintReleaseInput=nil
+        elseif not state.FeintHoldUntil or os.clock()>=state.FeintHoldUntil then
+            local input=state.FeintReleaseInput state.FeintReleaseInput=nil
+            state.ReleasingPerfect=true
+            guarded("feint release",modules.ClientShoot.HandleInputEnded,input)
+            state.ReleasingPerfect=false
+        end
+    end
     if not lateCancel.Pending()and within_shoot_range() and (config.PerfectCharge or config.UnsavableShot or state.AutoShot) and state.ShotInput and modules.ClientShoot.IsCharging() then
         if (modules.ClientShoot.GetFullChargeProgress() or 0) >= 1 then
             state.FullChargeAt = state.FullChargeAt or os.clock()
         end
-        if state.FullChargeAt and os.clock() - state.FullChargeAt >= modules.KickCore.Constants.FullChargeGraceSeconds then
+        if state.FullChargeAt and os.clock() - state.FullChargeAt >= modules.KickCore.Constants.FullChargeGraceSeconds
+            and(not state.FeintActive or not state.FeintHoldUntil or os.clock()>=state.FeintHoldUntil)then
             state.ReleasingPerfect = true
             modules.ClientShoot.HandleInputEnded(state.ShotInput)
             state.ReleasingPerfect = false
