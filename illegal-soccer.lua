@@ -90,6 +90,8 @@ return function(context)
     slider(shots,"LateCancelMargin","Cancel safety (ms)",10,100,5)
     toggle(shots,"FeintShot","Feint shot")
     slider(shots,"FeintChance","Feint chance (%)",0,100)
+    dropdown(shots,"FeintMode","Feint mode",{"Legit","Blatant"})
+    toggle(shots,"FeintDelay","Feint delay")
     slider(shots,"FeintTime","Feint duration",.6,1.6,.05)
     toggle(shots,"ShotPreview","Shot preview","ShotColor")
     local cancelShot
@@ -598,7 +600,7 @@ local config = {
     SuperchargeRange = 400, VolleyShotRange = 400, ShotTypes = {"Ground"}, ShotBoost = false, ShotBoostMultiplier = 1.5,
     UnsavableShot = false, PerfectCharge = false, AutoPass = false, SafePass = false, PassClearance = 7,
     LateShotCancel=false,LateCancelMargin=30,
-    CurveShot = false, CurveSide = "Auto", FeintShot = false, FeintChance = 50, FeintTime = 1, FlickShot = false, KeeperAutoTackle = false, KeeperTackleRange = 12,
+    CurveShot = false, CurveSide = "Auto", FeintShot = false, FeintChance = 50, FeintTime = 1, FeintDelay = true, FeintMode = "Legit", FlickShot = false, KeeperAutoTackle = false, KeeperTackleRange = 12,
     KeeperDiveOnContact = true, KeeperDiveRange = 10, KeeperAutoPosition = false, KeeperArcDepth = 6,
     AutoVolley = false, AutoVolleyRange = 80, TackleAimbot = false, AutoTackle = false,
     AutoBicycle = false, BicycleRange = 80, AutoFlick = false, AutoFlickRange = 10,
@@ -1400,8 +1402,10 @@ local function begin_shot_feint()
         for _,point in path do point.At=.18+.82*point.At/maximum end
         table.insert(path,1,{Offset=path[1].Offset,At=0})
         state.FeintPath=path
-        state.FeintDuration=math.clamp(tonumber(config.FeintTime)or 1,.6,1.6)
-        state.FeintHoldUntil=state.FeintStartedAt+state.FeintDuration
+        state.FeintDuration=config.FeintDelay and math.clamp(tonumber(config.FeintTime)or 1,.6,1.6)
+            or math.max(.08,(modules.KickCore.Constants.MaximumChargeSeconds-(modules.KickCore.Constants.AimLockSeconds or .1))*.9)
+        state.FeintHoldUntil=config.FeintDelay and(state.FeintStartedAt+state.FeintDuration)or nil
+        state.ActiveFeintMode=config.FeintMode
     else
         state.FeintHoldUntil=nil
     end
@@ -2018,7 +2022,12 @@ local function feint_aim(original)
     for i=2,#path do if progress<=path[i].At then a,b=path[i-1],path[i]break end end
     local alpha=math.clamp((progress-a.At)/math.max(.001,b.At-a.At),0,1)
     alpha=alpha*alpha*(3-2*alpha)
-    local offset=a.Offset:Lerp(b.Offset,alpha)
+    local offset
+    if(state.ActiveFeintMode or config.FeintMode)=="Blatant"then
+        offset=progress<.7 and a.Offset or Vector2.zero
+    else
+        offset=a.Offset:Lerp(b.Offset,alpha)
+    end
     if progress>=1 then offset=Vector2.zero end
     local aim=state.FeintBaseAim
     local frame=CFrame.lookAt(Vector3.zero,aim.Direction)*CFrame.Angles(math.rad(offset.Y*14),math.rad(offset.X*24),0)
@@ -2253,7 +2262,7 @@ local function install_hooks()
                 if config.FeintShot and not bicycle and not headbutt and not state.MagnetSteal and not state.FlickVolley
                     and not is_goalkeeper()and owns_ball()and within_shoot_range()then
                     state.FeintPrepared=feint_random:NextNumber()<math.clamp(config.FeintChance,0,100)/100
-                    if state.FeintPrepared then
+                    if state.FeintPrepared and config.FeintDelay then
                         maximum=math.max(maximum or 0,math.clamp(tonumber(config.FeintTime)or 1,.6,1.6)+
                             (modules.KickCore.Constants.AimLockSeconds or .1)+.08)
                     end
@@ -3022,16 +3031,21 @@ local function likely_redirect_receiver(current,boundary,crossing,now,defendedGo
     local kicker=current.LastKickerUserId or state.LastBallCarrier
     local cached=state.RedirectPrediction
     local spin=current.Spin or Vector3.zero
-    if cached and now-cached.At<(cached.Receiver and .05 or .025)and cached.Kicker==kicker and cached.Goal==defendedGoal
+    if cached and not cached.Receiver and now-cached.At<.015 and cached.Kicker==kicker and cached.Goal==defendedGoal
         and(spin-cached.Spin).Magnitude<1
         and(current.Velocity-cached.Velocity).Magnitude<8 and(current.Position-cached.Position).Magnitude<3 then
         return cached.Receiver
     end
-    local horizon=1.25
+    local horizon=1.6
     local goalAt
     if defendedGoal then
-        local _,time=modules.Physics.GetFirstBoxEntry(current,boundary,defendedGoal,now,horizon,false)
-        goalAt=time
+        local m=get_mouth(defendedGoal)
+        if m then
+            local center=Vector3.new(m.PlanePosition.X,(m.BottomY+m.TopY)*.5,m.PlanePosition.Z)
+            local plane={CFrame=CFrame.lookAt(center,center+m.Forward),Size=Vector3.new(m.HalfWidth*2,m.TopY-m.BottomY,.05)}
+            local _,time=modules.Physics.GetFirstBoxEntry(current,boundary,plane,now,horizon,false)
+            goalAt=time
+        end
     end
     if goalAt then horizon=math.min(horizon,math.max(0,goalAt-now-.005))end
     if horizon<=.005 then return nil end
@@ -3046,8 +3060,9 @@ local function likely_redirect_receiver(current,boundary,crossing,now,defendedGo
     local found
     if #receivers>0 then
         local previous=current.Position
-        local step=horizon/(mobile_device and 10 or 14)
-        for i=1,mobile_device and 10 or 14 do
+        local count=math.clamp(math.ceil(horizon/.05),8,mobile_device and 24 or 32)
+        local step=horizon/count
+        for i=1,count do
             local elapsed=i*step
             local sample=modules.Physics.GetStateAtTime(current,now+elapsed,boundary)
             if not sample then break end
@@ -3089,7 +3104,12 @@ local function keeper_step()
         state.KeeperCarrierSince=os.clock()
     end
     if carrier then state.Crossing=nil end
-    if carrier then state.LastBallCarrier=carrier end
+    if carrier then
+        state.LastBallCarrier=carrier state.RedirectPrediction=nil
+    end
+    if state.RedirectReceiverUntil and os.clock()>state.RedirectReceiverUntil then
+        state.RedirectReceiver=nil state.RedirectReceiverUntil=nil
+    end
     local contactDelay=(state.KeeperInterceptedAt and os.clock()-state.KeeperInterceptedAt<1)and 1 or .35
     if config.KeeperDiveOnContact and not(config.KeeperAntiRedirect and state.RedirectReceiver==carrier)and carrier and os.clock()-(state.KeeperCarrierSince or 0)>=contactDelay
         and not modules.Dive.IsDiveConstraintActive(root)
@@ -3100,6 +3120,7 @@ local function keeper_step()
         for _,actor in ipairs(state.Actors)do
             if actor.UserId==carrier and not actor.Friendly and actor.Root.Parent and actor.Character.Parent
                 and not actor.Character:GetAttribute("Ragdolled")
+                and not(config.KeeperAntiRedirect and modules.ActionCharge.IsCharging({Character=actor.Character}))
                 and (not ball or (ball-actor.Root.Position).Magnitude<=6)then
                 local predicted=actor.Root.Position+actor.Root.AssemblyLinearVelocity*config.KeeperContactLead
                 local inside=false
@@ -3128,6 +3149,20 @@ local function keeper_step()
         end
     end
     if carrier or not crossing then return keeper_position_step(root,goal,mouth,carrier)end
+    local ball_state,boundary=modules.Renderer.GetAuthoritativeMovementState()
+    local now=modules.Clock.GetSmoothedServerTime()
+    if not ball_state or not boundary or modules.Renderer.GetOwnedUserId()then state.Crossing=nil return false end
+    local current=modules.Physics.GetStateAtTime(ball_state,now,boundary)
+    if not current or current.Velocity:Dot(mouth.Forward)>=-.1 then state.Crossing=nil return false end
+    local receiver=guarded("redirect prediction",likely_redirect_receiver,current,boundary,crossing,now,goal)
+    if receiver then
+        state.RedirectReceiver=receiver.UserId
+        state.RedirectReceiverUntil=os.clock()+.18
+        state.MoveDirection=nil state.DiveDirection=nil
+        state.KeeperPositionDirection=nil state.KeeperPositionMoving=false
+        return false
+    end
+    state.RedirectReceiver=nil
     local remaining=crossing.Time-modules.Clock.GetSmoothedServerTime()
     if remaining<=0 then state.Crossing=nil return false end
     local delta=crossing.Position-root.Position
@@ -3145,17 +3180,6 @@ local function keeper_step()
         if distance>2 then state.MoveDirection=flat(delta)end
         return true
     end
-    local ball_state,boundary=modules.Renderer.GetAuthoritativeMovementState()
-    local now=modules.Clock.GetSmoothedServerTime()
-    if not ball_state or not boundary or modules.Renderer.GetOwnedUserId()then state.Crossing=nil return false end
-    local current=modules.Physics.GetStateAtTime(ball_state,now,boundary)
-    if not current or current.Velocity:Dot(mouth.Forward)>=-.1 then state.Crossing=nil return false end
-    local receiver=likely_redirect_receiver(current,boundary,crossing,now,goal)
-    if receiver then
-        state.RedirectReceiver=receiver.UserId
-        return keeper_position_step(root,goal,mouth,nil)
-    end
-    state.RedirectReceiver=nil
     local position,time=crossing.Position,crossing.Time
     if os.clock()-(crossing.CalculatedAt or 0)>.06 then
         position,time=modules.Physics.GetFirstBoxEntry(current,boundary,crossing.Box,now,2.5,false)
@@ -3373,6 +3397,7 @@ local function automation_step()
         modules.Sprint.ToggleSprintButton()
         state.OwnedSprintToggle = true
     end
+    if not config.FeintDelay then state.FeintHoldUntil=nil end
     if state.FeintReleaseInput then
         if not modules.ClientShoot.IsCharging()then state.FeintReleaseInput=nil
         elseif not state.FeintHoldUntil or os.clock()>=state.FeintHoldUntil then
@@ -3732,7 +3757,7 @@ local ok, err = xpcall(function()
         accumulator += dt
         if accumulator < 0.04 then return end
         accumulator = 0
-        if ready("actors", 0.35) then guarded("actors", refresh_actors) end
+        if ready("actors",config.AutoGoalkeeper and config.KeeperAntiRedirect and .1 or .35) then guarded("actors", refresh_actors) end
         if ready("world", 0.5) then guarded("world", refresh_items) end
         if ready("hazards", 0.3) then guarded("hazards", update_hazards) end
         if ready("target", 0.08) then
