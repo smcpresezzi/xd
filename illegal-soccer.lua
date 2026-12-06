@@ -1,4 +1,513 @@
 local Sources={
+    Spin=[==[
+return function(context)
+    local config,state,modules=context.Config,context.State,context.Modules
+    local player=context.Player
+    local spin={}
+    local session
+    local lockName="AxisSpinShot"
+    local previousRank=modules.AimFacing.LockPriorities[lockName]
+    modules.AimFacing.LockPriorities[lockName]=4
+    local function flat(value)
+        if typeof(value)~="Vector3"then return nil end
+        local v=Vector3.new(value.X,0,value.Z)
+        return v.Magnitude>.001 and v.Unit or nil
+    end
+    local function pose(direction)
+        local root=context.Root()
+        if not root or not direction then return end
+        modules.TurnControl.LockAutoRotate(lockName,direction)
+        local manager=player.Character:FindFirstChildOfClass("ControllerManager")
+        if manager then manager.FacingDirection=direction end
+        root.CFrame=CFrame.lookAt(root.Position,root.Position+direction)
+    end
+    function spin.Clear()
+        session=nil
+        state.SpinShotTarget=nil state.SpinShotActive=nil state.SpinShotArmed=nil
+        pcall(modules.TurnControl.ReleaseAutoRotate,lockName)
+    end
+    function spin.Begin(aim)
+        spin.Clear()
+        if not config.SpinShot or not context.CanAct()or context.IsGoalkeeper()
+            or state.AutoKickTarget or state.MagnetSteal then return end
+        local root=context.Root()
+        if not root then return end
+        local target=context.Target()
+        local direction
+        if typeof(target)=="Vector3"then direction=flat(target-root.Position)end
+        local rayDirection
+        if type(aim)=="table"or typeof(aim)=="Ray"then rayDirection=aim.Direction end
+        direction=direction or flat(rayDirection)or flat(root.CFrame.LookVector)
+        if not direction then return end
+        local degrees=({["90\194\176"]=90,["180\194\176"]=180,["360\194\176"]=360})[config.SpinShotTurn]or 360
+        session={Character=player.Character,Started=os.clock(),Direction=direction,Ray=rayDirection,
+            Target=target,Angle=math.rad(degrees),Duration=(degrees==360 and .2 or degrees==180 and .16 or .12)/math.clamp(tonumber(config.SpinShotSpeed)or 1,.25,4)}
+        state.SpinShotArmed=true
+    end
+    function spin.LineShown()
+        local current=session
+        if not current or current.LineAt then return end
+        local now=os.clock()
+        current.LineAt=now
+        local constants=modules.KickPowerups.GetChargeConstants(player.Character,modules.KickCore.Constants)
+        local finishAt=current.Started+math.max(.08,constants.MaximumChargeSeconds-(constants.AimLockSeconds or .1))
+        current.Duration=math.min(current.Duration,math.max(.04,finishAt-now-.015))
+        current.SpinAt=math.max(now,finishAt-current.Duration-.015)
+        local target=context.Target()
+        if typeof(target)=="Vector3"then
+            current.Target=target
+            local root=context.Root()
+            if root then current.Direction=flat(target-root.Position)or current.Direction end
+        end
+        state.SpinShotTarget=current.Target
+    end
+    function spin.AttachPreview(patch)
+        local function find(fn)
+            if type(fn)~="function"then return end
+            for _,value in pairs(debug.getupvalues(fn))do
+                if type(value)=="table"and type(value.Update)=="function"and type(value.Stop)=="function"
+                    and type(value.SetAimLock)=="function"and type(value.Commit)=="function"then return value end
+            end
+        end
+        local preview=find(modules.ClientShoot.UpdateChargePath)
+        if not preview then
+            for _,value in pairs(debug.getupvalues(modules.ClientShoot.UpdateChargePath))do
+                if type(value)=="function"then preview=find(value)if preview then break end end
+            end
+        end
+        if not preview then state.Errors["spin preview"]="Local charge preview unavailable"return false end
+        patch(preview,"Update",function(original)
+            return function(...)
+                local result=table.pack(original(...))
+                spin.LineShown()
+                return table.unpack(result,1,result.n)
+            end
+        end)
+        return true
+    end
+    function spin.PreviewAim(original)
+        local current=session
+        if not current or not current.LineAt or current.Done or type(original)~="table"then return nil end
+        local alpha=math.clamp((os.clock()-current.SpinAt)/current.Duration,0,1)
+        if alpha>=1 then current.Done=true return nil end
+        local base=current.Ray or original.Direction
+        if typeof(base)~="Vector3"or base.Magnitude<.001 then return nil end
+        local angle=-current.Angle*(1-alpha)
+        local c,s=math.cos(angle),math.sin(angle)
+        local direction=Vector3.new(base.X*c+base.Z*s,base.Y,-base.X*s+base.Z*c).Unit
+        local result=table.clone(original)
+        result.Direction=direction result.TargetPosition=nil result.ClientHit=nil
+        if typeof(result.Origin)=="Vector3"then result.CameraCFrame=CFrame.lookAt(result.Origin,result.Origin+direction)end
+        return result
+    end
+    function spin.Aim(original)
+        if not session or type(original)~="table"then return original end
+        local direction=session.Ray
+        if typeof(session.Target)=="Vector3"and typeof(original.Origin)=="Vector3"then
+            local delta=session.Target-original.Origin
+            if delta.Magnitude>.001 then direction=delta.Unit end
+        end
+        if typeof(direction)~="Vector3"then return original end
+        local result=table.clone(original)
+        result.Direction=direction
+        if typeof(result.Origin)=="Vector3"then result.CameraCFrame=CFrame.lookAt(result.Origin,result.Origin+direction)end
+        return result
+    end
+    function spin.Finish()
+        if session and session.LineAt then session.Done=true pose(session.Direction)end
+    end
+    function spin.Step()
+        local current=session
+        if not current then return end
+        if not config.SpinShot or not state.Alive or player.Character~=current.Character or not context.CanAct()
+            or not modules.ClientShoot.IsCharging()or current.Character:GetAttribute("Ragdolled")
+            or modules.Tackle.IsSlideTackling()or os.clock()-current.Started>8 then spin.Clear()return end
+        if not current.LineAt or os.clock()<current.SpinAt then return end
+        state.SpinShotActive=true
+        if current.Done then pose(current.Direction)return end
+        local alpha=math.clamp((os.clock()-current.SpinAt)/current.Duration,0,1)
+        local angle=-current.Angle*(1-alpha)
+        local c,s=math.cos(angle),math.sin(angle)
+        local d=current.Direction
+        pose(Vector3.new(d.X*c+d.Z*s,0,-d.X*s+d.Z*c))
+        if alpha>=1 then current.Done=true end
+    end
+    function spin.Cleanup()
+        spin.Clear()
+        if modules.AimFacing.LockPriorities[lockName]==4 then modules.AimFacing.LockPriorities[lockName]=previousRank end
+    end
+    return spin
+end
+]==],
+    Tech=[==[
+return function(context)
+    local config,state,modules=context.Config,context.State,context.Modules
+    local player=context.Player
+    local tech={}
+    local active
+    local nextAttempt=0
+    local function physicalJumpDown()
+        local input=context.Input
+        if not input then return false end
+        for _,event in ipairs(input:GetKeysPressed())do
+            if modules.Keybinds.Matches("Jump",event)then return true end
+        end
+        for _,pad in ipairs(input:GetConnectedGamepads())do
+            for _,event in ipairs(input:GetGamepadState(pad))do
+                if event.UserInputState==Enum.UserInputState.Begin and modules.Keybinds.Matches("Jump",event)then return true end
+            end
+        end
+        local binding=modules.Keybinds.Get("Jump")
+        for _,kind in ipairs(binding.InputTypes or {})do
+            if kind.Name:find("MouseButton",1,true)and input:IsMouseButtonPressed(kind)then return true end
+        end
+        return false
+    end
+    local function releaseSyntheticJump()
+        if physicalJumpDown()then return false end
+        modules.Movement.ReleaseJump()
+        if modules.Movement.SetJumpStateBlocked then modules.Movement.SetJumpStateBlocked("HeldJump",false)end
+        return true
+    end
+    local function clear(cancel)
+        local session=active
+        active=nil
+        if session and(session.JumpHeld or session.PreparedJump)then pcall(releaseSyntheticJump)end
+        if session and session.Input and cancel and modules.ClientShoot.IsCharging()then
+            pcall(modules.ClientShoot.CancelCharge)
+        end
+        state.FlickTechActive=nil state.FlickTechShot=nil state.FlickTechMove=nil
+    end
+    function tech.Cleanup()clear(true)end
+    function tech.Begin()
+        local now=os.clock()
+        if active or now<nextAttempt or not config.FlickTech or not context.CanAct()or not context.OwnsBall()
+            or context.IsGoalkeeper()or modules.ClientShoot.IsCharging()or modules.Pass.IsCharging()
+            or modules.Tackle.IsSlideTackling()or modules.Controls.IsOnCooldown("RainbowFlick")
+            or modules.Controls.IsOnCooldown("Kick")or not modules.Controls.IsRainbowFlickUnlocked()then return false end
+        nextAttempt=now+.25
+        if not state.NativeFlick then
+            for _,callback in ipairs(getgc(true))do
+                if type(callback)=="function"and debug.info(callback,"n")=="beginRainbowFlick"
+                    and debug.info(callback,"s")=="ReplicatedStorage.Client.Gameplay.Gameplay"then
+                    state.NativeFlick=callback break
+                end
+            end
+        end
+        if not state.NativeFlick then state.Errors["flick tech"]="Native flick action unavailable"return false end
+        local ok,result=pcall(state.NativeFlick)
+        if not ok then state.Errors["flick tech"]=tostring(result)return false end
+        if result~=Enum.ContextActionResult.Sink or not modules.RainbowFlick.GetWindingUpUntil(player)then return false end
+        context.Prepare()
+        local followup=math.clamp(tonumber(config.FlickTechShotDelay)or 150,0,500)/1000
+        local contactSeconds=modules.RainbowFlick.GetLaunchNoTouchSeconds(player.Character)
+        active={Character=player.Character,JumpAt=now+modules.RainbowFlick.Constants.BallDetachSeconds+math.max(.25,contactSeconds-.06),ShotDelay=followup,
+            Expires=now+2.2,Stage="Jump"}
+        state.FlickTechActive=true
+        state.Errors["flick tech"]=nil state.Errors["flick tech jump"]=nil
+        return true
+    end
+    function tech.Step()
+        local session=active
+        if not session then return end
+        local now=os.clock()
+        if not state.Alive or not config.FlickTech or not context.CanAct()
+            or player.Character~=session.Character or now>session.Expires then clear(true)return end
+        local owner=modules.Renderer.GetOwnedUserId()
+        if owner and owner~=player.UserId then clear(true)return end
+        local humanoid=session.Character:FindFirstChildOfClass("Humanoid")
+        if not humanoid or humanoid.Health<=0 then clear(true)return end
+        if session.JumpHeld and now>=session.JumpReleaseAt then
+            releaseSyntheticJump()
+            session.JumpHeld=false
+        end
+        if session.Stage=="Jump"then
+            if now<session.JumpAt then return end
+            if not session.PreparedJump then
+                if not releaseSyntheticJump()then return end
+                session.PreparedJump=true
+            end
+            if modules.Movement.Jump()then
+                session.JumpHeld=true session.JumpReleaseAt=now+.2 session.Stage="Air"session.JumpedAt=now
+            elseif now>session.JumpAt+.25 then state.Errors["flick tech jump"]="Native jump request rejected"clear(true)end
+            return
+        end
+        if session.Stage=="Air"then
+            if now<session.JumpedAt+session.ShotDelay then return end
+            if modules.CharacterControllers.IsLanded(session.Character,humanoid)then
+                if now-session.JumpedAt>.25 then clear(true)end
+                return
+            end
+            local owns=context.OwnsBall()
+            local evaluation=not owns and modules.Volley.GetEvaluation(session.Character)or nil
+            if not owns and not evaluation then return end
+            local input=modules.Controls.CreateInput("Kick")
+            if not input then clear(true)return end
+            state.FlickTechShot=true
+            session.Input=input
+            local ok,err=pcall(modules.ClientShoot.HandleInputBegan,input,false)
+            if not ok then state.Errors["flick tech shot"]=tostring(err)clear(true)return end
+            if modules.ClientShoot.IsCharging()then
+                session.Stage="Shot"session.ShotAt=now
+
+            else
+                pcall(modules.ClientShoot.HandleInputEnded,input)
+                session.Input=nil state.FlickTechShot=nil
+            end
+            return
+        end
+        if session.Stage=="Shot"then
+            if not modules.ClientShoot.IsCharging()then clear(false)return end
+            local constants=modules.KickPowerups.GetChargeConstants(session.Character,modules.KickCore.Constants)
+            local full=(modules.ClientShoot.GetFullChargeProgress()or 0)>=1
+            local landed=modules.CharacterControllers.IsLanded(session.Character,humanoid)
+            local minimum=modules.KickCore.GetMinimumReleaseSeconds(constants)
+            if full or now-session.ShotAt>=constants.MaximumChargeSeconds
+                or(landed and now-session.ShotAt>=minimum)then
+                local ok,err=pcall(modules.ClientShoot.HandleInputEnded,session.Input)
+                if not ok then state.Errors["flick tech release"]=tostring(err)end
+                clear(modules.ClientShoot.IsCharging())
+                nextAttempt=now+.3
+            end
+        end
+    end
+    return tech
+end
+]==],
+    Extensions=[==[
+return function(context)
+    local config,state,modules=context.Config,context.State,context.Modules
+    local player=context.Player
+    local extension={}
+    local charges=setmetatable({},{__mode="k"})
+    local shots={}
+    local activeKick
+    local nextKick=0
+    local catchUntil=0
+    local nextCatch=0
+    local nextPredict=0
+    local catchTarget
+    local lastFlight
+    local function flat(v)
+        local value=Vector3.new(v.X,0,v.Z)
+        return value.Magnitude>.001 and value.Unit or nil
+    end
+    local function finite(v)
+        return typeof(v)=="Vector3"and v.X==v.X and v.Y==v.Y and v.Z==v.Z and v.Magnitude<1e6
+    end
+    local function chargeConstants(character)
+        return modules.KickPowerups.GetChargeConstants(character,modules.KickCore.Constants)
+    end
+    local function fullPower(character,seconds)
+        return modules.KickCore.IsFullPower(seconds,chargeConstants(character),modules.KickPowerups.GetMultiplier(character))
+    end
+    local function onEffect(kind,userId,passType,animation,seconds,aim,other,velocity,started)
+        if type(userId)~="number"or userId==player.UserId then return end
+        if kind=="KickChargeStarted"or kind=="KickChargeUpdated"then
+            if passType~="Shot"then shots[userId]={PassType=passType,At=workspace:GetServerTimeNow()}return end
+            local time=workspace:GetServerTimeNow()
+            shots[userId]={Start=time-math.max(0,type(seconds)=="number"and seconds or 0),At=time,PassType=passType}
+        elseif kind=="KickReleased"then
+            shots[userId]={Seconds=type(seconds)=="number"and seconds or 0,Released=workspace:GetServerTimeNow(),PassType=passType}
+        elseif kind=="KickChargeCanceled"then shots[userId]=nil end
+    end
+    for _,name in ipairs({"TackleEffect","ActionPresentationUpdate"})do
+        local ok,remote=pcall(modules.Remotes.Get,"Ball",name)
+        if ok and remote and remote.OnClientEvent then context.Connect(remote.OnClientEvent,onEffect)end
+    end
+    if modules.ActionCharge and modules.ActionCharge.StateChanged then
+        context.Connect(modules.ActionCharge.StateChanged.Event,function(character,active)
+            if typeof(character)=="Instance"then charges[character]=active and workspace:GetServerTimeNow()or nil end
+        end)
+    end
+    function extension.ChargedKickThreat(enemy,charging,lead)
+        local now=workspace:GetServerTimeNow()
+        local record=shots[enemy.UserId]
+        if record and record.PassType~="Shot"then return false end
+        if record and record.Released then
+            return now-record.Released<=.16 and fullPower(enemy.Character,record.Seconds)
+        end
+        if not charging then charges[enemy.Character]=nil return false end
+        local seen=charges[enemy.Character]
+        if not seen then seen=now charges[enemy.Character]=seen end
+        local elapsed=record and now-record.Start or now-seen
+        return fullPower(enemy.Character,elapsed)
+    end
+    local function clearKick(cancel)
+        local owned=activeKick
+        if owned and cancel then pcall(modules.ClientShoot.CancelCharge)end
+        activeKick=nil
+        state.AutoKickTarget=nil state.AutoKickStarting=nil state.AutoKickInput=nil
+        pcall(modules.TurnControl.ReleaseAutoRotate,"AxisAutoKick")
+    end
+    local function clearCatch()
+        catchTarget=nil catchUntil=0 state.CatchDirection=nil state.CatchTarget=nil
+        pcall(modules.Movement.ClearMultiplier,"AxisBallCatch")
+    end
+    function extension.Suspend()clearKick(true)clearCatch()end
+    function extension.Reset()
+        clearKick(true)clearCatch()
+        table.clear(charges)table.clear(shots)
+        lastFlight=nil nextPredict=0
+    end
+    function extension.ConfigChanged(key,value)
+        if key=="AutoKick"and not value then clearKick(true)end
+        if key=="CatchBall"and not value then clearCatch()end
+        if key=="AutoDribble"and not value then table.clear(charges)end
+    end
+    local function kickTarget(root)
+        local nearest,distance
+        local range=math.clamp(config.AutoKickRange,2,9)
+        local box=modules.Hitboxes.Kick
+        local grown={Size=box.Size+Vector3.new(1.25,4,1.25),CFrameOffset=box.CFrameOffset,Shape=box.Shape}
+        for _,actor in ipairs(state.Actors)do
+            if not actor.Friendly and actor.Root.Parent and actor.Character.Parent
+                and not actor.Character:GetAttribute("Ragdolled")and not actor.Character:GetAttribute("Dribbling")then
+                local offset=actor.Root.Position-root.Position
+                local d=offset.Magnitude
+                local direction=flat(offset)
+                if d<=range and(not distance or d<distance)and direction then
+                    local frame={CFrame=CFrame.lookAt(root.Position,root.Position+direction)}
+                    local predicted=actor.Root.Position+actor.Root.AssemblyLinearVelocity*.08
+                    if modules.Hitboxes.ContainsPoint(frame,grown,predicted)then
+                        nearest=actor distance=d
+                    end
+                end
+            end
+        end
+        return nearest
+    end
+    local function kickStep(root,hasBall,now)
+        if activeKick then
+            local enemy=activeKick.Enemy
+            if not config.AutoKick or hasBall or not enemy.Root.Parent or not enemy.Character.Parent
+                or enemy.Friendly or enemy.Character:GetAttribute("Ragdolled")or enemy.Character:GetAttribute("Dribbling")
+                or(enemy.Root.Position-root.Position).Magnitude>math.clamp(config.AutoKickRange,2,9)+.5 then
+                clearKick(true)return false
+            end
+            if not modules.ClientShoot.IsCharging()then clearKick(false)return false end
+            local target=kickTarget(root)
+            if not target or target.UserId~=enemy.UserId then clearKick(true)return false end
+            state.AutoKickTarget=enemy.Root.Position+enemy.Root.AssemblyLinearVelocity*.05
+            local direction=flat(state.AutoKickTarget-root.Position)
+            if direction then modules.TurnControl.LockAutoRotate("AxisAutoKick",direction)end
+            if now>=activeKick.ReleaseAt then
+                local input=activeKick.Input
+                local ok,err=pcall(modules.ClientShoot.HandleInputEnded,input)
+                if not ok then state.Errors["auto kick release"]=tostring(err)end
+                if modules.ClientShoot.IsCharging()then clearKick(true)else clearKick(false)end
+                nextKick=now+.8
+            end
+            return true
+        end
+        if not config.AutoKick or hasBall or now<nextKick or modules.ClientShoot.IsCharging()
+            or modules.Pass.IsCharging()or modules.Controls.IsOnCooldown("Kick")or state.MagnetStealInput
+            or modules.Tackle.IsSlideTackling()or modules.Dive.IsDiveConstraintActive(root)
+            or modules.Volley.IsAvailable(player.Character)then return false end
+        local enemy=kickTarget(root)
+        if not enemy then return false end
+        if modules.Renderer.GetOwnedUserId()==enemy.UserId
+            and(config.AutoTackle or config.KeeperAutoTackle)and not modules.Controls.IsOnCooldown("Tackle")then return false end
+        local input=modules.Controls.CreateInput("Kick")
+        if not input then return false end
+        state.AutoKickTarget=enemy.Root.Position
+        state.AutoKickStarting=true state.AutoKickInput=input
+        local direction=flat(state.AutoKickTarget-root.Position)
+        if direction then modules.TurnControl.LockAutoRotate("AxisAutoKick",direction)end
+        local ok,err=pcall(modules.ClientShoot.HandleInputBegan,input,false)
+        state.AutoKickStarting=nil
+        if ok and modules.ClientShoot.IsCharging()then
+            activeKick={Enemy=enemy,Input=input,ReleaseAt=now+chargeConstants(player.Character).MaximumChargeSeconds}
+            clearCatch()
+            return true
+        end
+        if not ok then state.Errors["auto kick start"]=tostring(err)end
+        clearKick(false)nextKick=now+.2
+        return false
+    end
+    local function catchStep(root,now)
+        if not config.CatchBall or(context.IsGoalkeeper()and config.AutoGoalkeeper)or context.OwnsBall()or modules.Renderer.GetOwnedUserId()
+            or modules.ClientShoot.IsCharging()or modules.Pass.IsCharging()
+            or modules.Tackle.IsSlideTackling()or modules.Dive.IsDiveConstraintActive(root)then
+            clearCatch()return
+        end
+        local humanoid=player.Character:FindFirstChildOfClass("Humanoid")
+        if not humanoid then clearCatch()return end
+        if catchTarget and now<catchUntil then
+            local direction=flat(catchTarget-root.Position)
+            if direction then
+                state.CatchDirection=direction state.CatchTarget=catchTarget
+                local speed=math.clamp(config.CatchBoostSpeed,20,65)
+                local velocity=root.AssemblyLinearVelocity
+                local remaining=Vector3.new(catchTarget.X-root.Position.X,0,catchTarget.Z-root.Position.Z).Magnitude
+                speed=math.min(speed,remaining/.12)
+                root.AssemblyLinearVelocity=Vector3.new(direction.X*speed,velocity.Y,direction.Z*speed)
+            end
+            return
+        end
+        clearCatch()
+        if now<nextCatch or now<nextPredict then return end
+        nextPredict=now+.12
+        local ball,boundary=modules.Renderer.GetAuthoritativeMovementState()
+        if not ball or not boundary then return end
+        local serverNow=modules.Clock.GetSmoothedServerTime()
+        local current=modules.Physics.GetStateAtTime(ball,serverNow,boundary)
+        if not current or not finite(current.Position)or current.Mode=="Resting"then return end
+        local range=math.clamp(config.CatchBallRange,8,40)
+        if(current.Position-root.Position).Magnitude>range*2+10 then return end
+        local landing=modules.Physics.GetLanding(current,boundary,serverNow,2.5)
+        if not landing or not finite(landing.Position)then return end
+        local delta=landing.Position-root.Position
+        if Vector3.new(delta.X,0,delta.Z).Magnitude>range or current.Position.Y<root.Position.Y+3 then return end
+        local flight=ball.FlightStartedAt or ball.StartedAt
+        if flight and lastFlight==flight then return end
+        local speed=math.clamp(config.CatchBoostSpeed,20,65)
+        local grounded=modules.CharacterControllers.IsLanded(player.Character,humanoid)
+        local gravity=workspace.Gravity
+        local jumpHeight=math.clamp(config.CatchJumpHeight,6,24)
+        local destination,contactTime,height
+        for i=2,10 do
+            local t=i*.1
+            local sample=modules.Physics.GetStateAtTime(current,serverNow+t,boundary)
+            if sample and finite(sample.Position)then
+                local offset=sample.Position-root.Position
+                local horizontal=Vector3.new(offset.X,0,offset.Z).Magnitude
+                local upward=(offset.Y-2.5+gravity*t*t*.5)/t
+                local needed=upward>0 and upward*upward/(2*gravity)or 0
+                if horizontal<=range and horizontal<=speed*t and needed<=jumpHeight
+                    and sample.Position.Y>=root.Position.Y+1 then
+                    destination=sample.Position contactTime=t height=math.max(6,needed)break
+                end
+            end
+        end
+        if not destination then
+            if landing.Time-serverNow>.8 then
+                destination=landing.Position contactTime=.5
+            else return end
+        end
+        if height and grounded then
+            local oldHeight=humanoid.JumpHeight
+            local jumped=modules.CharacterControllers.RequestJump(player.Character,humanoid,height)
+            if humanoid.Parent and humanoid.JumpHeight~=oldHeight then humanoid.JumpHeight=oldHeight end
+            if not jumped then return end
+        elseif height and not grounded then return end
+        lastFlight=flight
+        catchTarget=destination catchUntil=now+math.min(contactTime+.08,.8)
+        nextCatch=now+1.1
+        state.CatchTarget=destination
+        state.CatchDirection=flat(destination-root.Position)
+    end
+    function extension.Step(root,hasBall)
+        if not context.CanAct()then clearKick(true)clearCatch()return false end
+        local now=os.clock()
+        if kickStep(root,hasBall,now)then return true end
+        catchStep(root,now)
+        return false
+    end
+    function extension.Cleanup()extension.Reset()end
+    return extension
+end
+]==],
     Appearance=[==[
 return function(context)
     local players=game:GetService("Players")
@@ -15,6 +524,11 @@ return function(context)
         ["Baby Sponge"]={Outfit=5224580077942468},
         ["Triple T"]={Outfit=5604556804819813},
         ["Mega Skipper"]={Outfit=5175938875457362},
+        ["Mini Cristiano Ronaldo"]={Outfit=4832136926212054},
+        ["Hulk"]={Outfit=6415971721519034},
+        ["Terence Bird"]={Outfit=6190707410270776},
+        ["Snow Leopard Mei Mei"]={Outfit=5709323907894613},
+        ["Little Kitten"]={Outfit=5022136247843657},
         ["Chunky Triple T"]={Asset=74292470503949,Type=Enum.AccessoryType.Back},
         ["Mama Coco Suit"]={Asset=125521988456587,Type=Enum.AccessoryType.Shirt,Layered=true},
     }
@@ -253,7 +767,7 @@ return function(context)
     local controls={}
     local bindsReady=false
     local bound={ShotAimbot=true,AutoGoalkeeper=true,BallMagnet=true,SpeedBoost=true,ItemAimbot=true,
-        LateShotCancel=true,AutoPlay=true,AutoFlick=true,AutoBicycle=true,AutoTackle=true,TackleSpeed=true,IgnoreCorrections=true,HazardShield=true}
+        SpinShot=true,AutoKick=true,CatchBall=true,LateShotCancel=true,AutoPlay=true,AutoFlick=true,AutoBicycle=true,AutoTackle=true,TackleSpeed=true,IgnoreCorrections=true,HazardShield=true}
     local function toggle(section,key,name,color)
         local control=section:Toggle({Name=name,Flag="IS_"..key,Default=config[key],Callback=function(value)context.Set(key,value)end})
         controls[key]=control
@@ -336,6 +850,8 @@ return function(context)
     toggle(defense,"TackleAimbot","Tackle aim")
     toggle(defense,"TackleClosest","Target closest opponent")
     toggle(defense,"AutoTackle","Auto tackle")
+    toggle(defense,"AutoKick","Auto kick")
+    slider(defense,"AutoKickRange","Kick range",2,9,.5)
     dropdown(defense,"TackleMode","Tackle mode",{"Legit","Blatant"})
     slider(defense,"TackleRange","Tackle range",5,27)
     toggle(defense,"TackleSpeed","Tackle boost")
@@ -358,6 +874,23 @@ return function(context)
     slider(items,"ItemAimFOV","Aim FOV",30,500)
     toggle(items,"ShowItemFOV","Show FOV","ItemFOVColor")
     toggle(items,"AutoUseItem","Auto use")
+    local techPage=window:Page({Name="Tech",Icon="7733799969"})
+    local spinSection=techPage:Section({Name="Spin shoot",Side=2})
+    toggle(spinSection,"SpinShot","Spin shoot")
+    dropdown(spinSection,"SpinShotTurn","Turn",{"90\194\176","180\194\176","360\194\176"})
+    slider(spinSection,"SpinShotSpeed","Spin speed",.25,4,.05)
+    local flickSection=techPage:Section({Name="Flick tech",Side=1})
+    local flickToggle=toggle(flickSection,"FlickTech","Flick tech")
+    local flickBind=flickToggle:GetBind({Flag="IS_FlickTechKey",Default=Enum.KeyCode.V,Mode="Hold",Callback=function()end})
+    slider(flickSection,"FlickTechShotDelay","Jump to shot delay (ms)",0,500,10)
+    context.Connect(input.InputBegan,function(event,processed)
+        if processed or not bindsReady or library.RestoringConfig or library.BindModal
+            or input:GetFocusedTextBox()or event.UserInputType==Enum.UserInputType.Touch then return end
+        local key=flickBind:Get()
+        if key~=tostring(Enum.KeyCode.Backspace)and(tostring(event.KeyCode)==key or tostring(event.UserInputType)==key)then
+            context.TriggerFlickTech()
+        end
+    end)
     local visuals=window:Page({Name="Visuals",Icon="100033680381365"})
     local players=visuals:Section({Name="Players",Side=1})
     toggle(players,"PlayerESP","Boxes","EnemyColor")
@@ -422,9 +955,13 @@ return function(context)
     slider(possession,"MagnetRange","Range",4,24)
     slider(possession,"MagnetStealRange","Steal distance",2,5,.1)
     slider(possession,"MagnetCooldown","Cooldown",.3,2,.1)
+    toggle(possession,"CatchBall","Catch the ball")
+    slider(possession,"CatchBallRange","Catch range",8,40,1)
+    slider(possession,"CatchBoostSpeed","Catch boost speed",20,65,1)
+    slider(possession,"CatchJumpHeight","Catch jump height",6,24,1)
     local appearanceSection=utility:Section({Name="Appearance",Side=1})
     toggle(appearanceSection,"CustomModel","Custom model")
-    dropdown(appearanceSection,"ModelPreset","Preset",{"Baby Sponge","Triple T","Mega Skipper","Chunky Triple T","Mama Coco Suit"})
+    dropdown(appearanceSection,"ModelPreset","Preset",{"Baby Sponge","Triple T","Mega Skipper","Chunky Triple T","Mama Coco Suit","Mini Cristiano Ronaldo","Hulk","Terence Bird","Snow Leopard Mei Mei","Little Kitten"})
     local automation=utility:Section({Name="Automation",Side=2})
     toggle(automation,"AutoPlay","Auto play")
     local hazards=utility:Section({Name="Hazards",Side=1})
@@ -592,7 +1129,7 @@ return function(context)
                     entry.Stroke.Color=color entry.Box.Visible=config.PlayerESP
                     entry.Name.Text=actor.Name entry.Name.TextColor3=config.NameColor
                     entry.Name.Position=UDim2.fromOffset(top.X,y-2)entry.Name.Visible=config.PlayerNames
-                    entry.Tags.Text=table.concat(actor.Tags or {}," · ")
+                    entry.Tags.Text=table.concat(actor.Tags or {}," Â· ")
                     entry.Tags.TextColor3=color
                     entry.Tags.Position=UDim2.fromOffset(top.X,y+height+36)
                     entry.Tags.Visible=config.PlayerNames and #entry.Tags.Text>0
@@ -782,6 +1319,9 @@ local storage = game:GetService("ReplicatedStorage")
 local player_gui = local_player:WaitForChild("PlayerGui")
 local gui_parent = player_gui
 local library, window
+local spinShot
+local flickTech
+local extensions
 local appearance
 local player_visuals
 local ui_controls = {}
@@ -802,6 +1342,9 @@ local state = {
 }
 local config = {
     CustomModel=false,ModelPreset="Baby Sponge",
+    SpinShot=false,SpinShotSpeed=1,SpinShotTurn="360\194\176",
+    FlickTech=false,FlickTechShotDelay=150,
+    AutoKick=false,AutoKickRange=6,CatchBall=false,CatchBallRange=22,CatchBoostSpeed=42,CatchJumpHeight=14,
     KeeperAntiRedirect=true,
     SpeedBoost=false,SpeedMultiplier=1.3,AntiRagdoll=false,MagnetCooldown=.7,ShotMargin=2.5,
     PlayerNames=false,PlayerHealth=false,PlayerDistance=false,PlayerSkeletons=false,SkeletonThickness=1.2,
@@ -898,6 +1441,7 @@ local modules = {
     PracticeBoundary = module("Modules.Gameplay.PracticeBoundaryWorld"),
     Actors = module("Modules.Characters.Actors"),
     Controls = module("Modules.Gameplay.Controls"),
+    Keybinds = module("Modules.Gameplay.Keybinds"),
     ShotAssist = module("Modules.Actions.ShotAimAssist"),
     CharacterMotion = module("Modules.Characters.CharacterMotion"),
     CharacterControllers = module("Modules.Characters.CharacterControllers"),
@@ -912,6 +1456,7 @@ local modules = {
     DodgeAction = module("Modules.Actions.Dodge"),
     SlideTackle = module("Modules.Actions.SlideTackle"),
     Tackle = module("Client.Gameplay.Actions.SlideTackleInput"),
+    AimFacing = module("Modules.Actions.AimFacing"),
     TurnControl = module("Client.Gameplay.Player.TurnControl"),
     Call = module("Client.Gameplay.Actions.CallForPass"),
     Sprint = module("Client.Gameplay.Player.Sprint"),
@@ -1380,7 +1925,7 @@ local function dribble_threat(root,enemy,now)
             if forward and ping>0 and dribble_path_hits(root,enemy,forward,elapsed,shown,starts,ends,ping) then return true end
         end
     end
-    if charging or released then
+    if (charging or released)and extensions and extensions.ChargedKickThreat(enemy,charging,lead)then
         local velocity=their_root.AssemblyLinearVelocity
         local kicker=their_root.Position+velocity*math.min(ping+.1,.3)
         local facing=Vector3.new(their_root.CFrame.LookVector.X,0,their_root.CFrame.LookVector.Z)
@@ -1612,7 +2157,7 @@ local function begin_shot_feint()
     local prepared=state.FeintPrepared
     if prepared==nil then prepared=feint_random:NextNumber()<math.clamp(config.FeintChance,0,100)/100 end
     state.FeintPrepared=nil
-    state.FeintActive=config.FeintShot and within_shoot_range()and prepared==true
+    state.FeintActive=config.FeintShot and not config.SpinShot and within_shoot_range()and prepared==true
     state.FeintRealTarget=state.FeintActive and(state.ShotTarget or select_shot())or nil
     state.FeintStartedAt=os.clock()
     state.FeintPath=nil state.FeintBaseAim=nil state.FeintBaseTarget=nil state.FeintBlatantAim=nil
@@ -1645,6 +2190,7 @@ local function begin_shot_feint()
     state.ShotSolution=nil
 end
 local function shot_target()
+    if state.SpinShotTarget then return state.SpinShotTarget end
     if state.VolleyTarget then return state.VolleyTarget end
     if not within_shoot_range()then return nil end
     if state.FlickVolley and state.FlickShotTarget then return state.FlickShotTarget end
@@ -2241,6 +2787,11 @@ local function choose_shot(target,goal)
 end
 
 local function feint_aim(original)
+    if spinShot and state.SpinPreviewComputing then
+        local sweep=spinShot.PreviewAim(original)
+        if sweep then return sweep end
+    end
+    if state.SpinShotArmed or state.SpinShotActive then return nil end
     if not config.FeintShot or not state.FeintActive or state.FeintCommitted or not state.FeintPath then return nil end
     local target=state.FeintRealTarget or state.ShotTarget
     if not target then return nil end
@@ -2282,10 +2833,23 @@ end
 
 local function aim_payload(original)
     if not state.Alive or not can_act() then return original end
+    if state.AutoKickTarget then
+        local target=state.AutoKickTarget
+        local origin=original and original.Origin or workspace.CurrentCamera.CFrame.Position
+        if(target-origin).Magnitude>.01 then
+            local result=table.clone(original or {})
+            result.Origin=origin result.Direction=(target-origin).Unit
+            result.CameraCFrame=CFrame.lookAt(origin,target)
+            result.TargetPosition=target result.ClientHit=nil
+            return result
+        end
+        return original
+    end
     if not is_goalkeeper()and not state.MagnetSteal and(owns_ball()or modules.ClientShoot.IsCharging())then
         local fake=feint_aim(original)
         if fake then return fake end
     end
+    if spinShot and(state.SpinShotActive or state.SpinShotArmed)then original=spinShot.Aim(original)end
     if state.MagnetSteal then
         local target=state.MagnetStealTarget or modules.Renderer.GetPosition()
         local origin=original and original.Origin or workspace.CurrentCamera.CFrame.Position
@@ -2385,7 +2949,7 @@ local function rewrite_command(command)
         end
     end
     if not is_goalkeeper()and command.PassType=="Shot"then
-        local fake=feint_aim(command.AimDirection)
+        local fake=(spinShot and spinShot.PreviewAim(command.AimDirection))or feint_aim(command.AimDirection)
         if fake then
             command.AimDirection=fake command.KickDirection=flat(fake.Direction)
             command.TargetPosition=nil command.Curve=0
@@ -2500,6 +3064,7 @@ end)()
 
 
 local function install_hooks()
+    if spinShot then spinShot.AttachPreview(patch)end
     local chargeContext
     if debug.getupvalues then
         local ok,values=pcall(debug.getupvalues,modules.ClientShoot.UpdateChargePath)
@@ -2580,6 +3145,7 @@ local function install_hooks()
     end
     patch(modules.Shoot,"GetVelocity",function(original)
         return function(character,...)
+            if character==local_player.Character and state.AutoKickTarget then return original(character,...)end
             local args=table.pack(...)
             if character==local_player.Character and not state.MagnetSteal and not is_goalkeeper()and args[7]==nil then
                 local fake=feint_aim(args[2])
@@ -2632,6 +3198,7 @@ local function install_hooks()
     end
     patch(modules.Protocol,"Cancel",function(original)
         return function(command,...)
+            if spinShot then spinShot.Clear()end
             state.LockedShotTarget=nil state.LockedShotGoal=nil state.ShotSolution=nil
             state.FeintActive=false state.FeintCommitted=false state.FeintBaseAim=nil
             state.FeintPrepared=nil state.FeintHoldUntil=nil state.FeintReleaseInput=nil
@@ -2641,8 +3208,9 @@ local function install_hooks()
     for _, name in {"Start", "Update", "Release", "Send", "LockAim"} do
         patch(modules.Protocol, name, function(original)
             return function(command, ...)
+                if state.AutoKickTarget then return original(command,...)end
                 if type(command)=="table" and command.PassType=="Shot" then
-                    if name=="Start" and not state.MagnetSteal then
+                    if name=="Start" and not state.MagnetSteal and not state.FlickTechShot then
                         state.LockedShotTarget=nil state.LockedShotGoal=nil
                         begin_shot_feint()
                     end
@@ -2653,7 +3221,11 @@ local function install_hooks()
                         end
                     end
                 end
+                if(name=="LockAim"or name=="Release")and spinShot then spinShot.Finish()end
                 guarded("command aim", rewrite_command, command)
+                if name=="Start"and type(command)=="table"and command.PassType=="Shot"and spinShot then
+                    guarded("spin shoot",spinShot.Begin,command.AimDirection)
+                end
                 if name=="Release"and type(command)=="table"and command.PassType=="Shot"then
                     if not state.MagnetSteal then state.LastShotTarget=shot_target() state.LastShotAt=os.clock() end
                 end
@@ -2663,6 +3235,7 @@ local function install_hooks()
                     state.FlickVolley=false state.FlickShotTarget=nil state.FlickGoal=nil
                     state.VolleyTarget=nil state.VolleyGoal=nil
                     state.ShotStartedWithBall=nil
+                    if spinShot then spinShot.Clear()end
                     state.NativeCurve=nil
                     state.LockedShotTarget=nil state.LockedShotGoal=nil
                     state.FeintReleaseInput=nil state.FeintHoldUntil=nil
@@ -2687,13 +3260,14 @@ local function install_hooks()
     end)
     patch(modules.ClientShoot,"CancelCharge",function(original)
         return function(...)
+            if spinShot then spinShot.Clear()end
             lateCancel.Clear(false)
             return original(...)
         end
     end)
     patch(modules.ClientShoot, "HandleInputBegan", function(original)
         return function(input, processed, ...)
-            if is_goalkeeper()then return original(input,processed,...)end
+            if state.FlickTechShot or state.AutoKickStarting or is_goalkeeper()then return original(input,processed,...)end
             if config.FlickShot and modules.Controls.IsInput("Kick",input)then
                 state.FlickInputAt=os.clock()
                 state.FlickInputProcessed=processed
@@ -2714,7 +3288,8 @@ local function install_hooks()
     end)
     patch(modules.ClientShoot, "HandleInputEnded", function(original)
         return function(input, ...)
-            if is_goalkeeper()then return original(input,...)end
+            if spinShot then spinShot.Finish()end
+            if state.FlickTechShot or state.AutoKickInput or is_goalkeeper()then return original(input,...)end
             if modules.Controls.IsInput("Kick",input)and lateCancel.AutoQueue()then return true end
             if modules.Controls.IsInput("Kick",input)and config.FeintShot and state.FeintActive
                 and not state.FeintCommitted and state.FeintHoldUntil and os.clock()<state.FeintHoldUntil
@@ -2840,6 +3415,7 @@ local function install_hooks()
     patch(modules.CharacterControllers, "GetMoveCommand", function(original)
         return function(character, ...)
             if character == local_player.Character then
+                if state.CatchDirection then return state.CatchDirection end
                 if state.TackleDirection then return state.TackleDirection end
                 if state.DribbleDirection then return state.DribbleDirection end
                 if state.MoveDirection then
@@ -2890,6 +3466,17 @@ local function install_hooks()
         return function(...)
             if state.DiveDirection and state.AutomaticDiveThread==coroutine.running() then return true end
             return original(...)
+        end
+    end)
+
+    patch(modules.ClientShoot,"UpdateChargePath",function(original)
+        return function(...)
+            local previous=state.SpinPreviewComputing
+            state.SpinPreviewComputing=true
+            local result=table.pack(pcall(original,...))
+            state.SpinPreviewComputing=previous
+            if not result[1]then error(result[2],0)end
+            return table.unpack(result,2,result.n)
         end
     end)
 
@@ -3716,9 +4303,11 @@ local function automation_step()
         local character=local_player.Character
         if character and modules.Ragdoll.IsEnabled(character)then modules.Ragdoll.SetEnabled(character,false)end
     end
-    if not can_act() then return end
+    if not can_act() then if extensions then extensions.Suspend()end return end
     local root = local_root()
     local has_ball = owns_ball()
+    if state.FlickTechActive then if extensions then extensions.Suspend()end return end
+    if extensions and extensions.Step(root,has_ball)then return end
     if state.FlickPending and os.clock()>state.FlickPending then
         state.FlickPending=nil state.FlickJiggleSide=nil
     end
@@ -3948,6 +4537,10 @@ end
 local function unload()
     if not state.Alive then return end
     lateCancel.Clear(true)
+    run_service:UnbindFromRenderStep("AxisIllegalSpinShot")
+    if spinShot then spinShot.Cleanup()end
+    if flickTech then flickTech.Cleanup()end
+    if extensions then extensions.Cleanup()end
     if appearance then appearance.Cleanup()end
     state.Alive = false
     if state.MouseUnlockCleanup then state.MouseUnlockCleanup()state.MouseUnlockCleanup=nil end
@@ -3986,6 +4579,9 @@ end
 
 local function set_config(key,value)
     config[key]=value
+    if(key=="SpinShot"and not value)or key=="SpinShotTurn"then if spinShot then spinShot.Clear()end end
+    if key=="FlickTech"and not value and flickTech then flickTech.Cleanup()end
+    if extensions then extensions.ConfigChanged(key,value)end
     if appearance and(key=="CustomModel"or key=="ModelPreset")then appearance.Refresh()end
     if key=="LateShotCancel"and not value then lateCancel.Clear(true)end
     if key=="TackleMode"or(key=="TackleClosest"and not value)or(key=="TackleAimbot"and not value)or(key=="AutoTackle"and not value)then
@@ -4046,6 +4642,7 @@ local function set_config(key,value)
 end
 local function build_ui()
     local ui=assert(loadstring(Sources.UI))()({Config=config,State=state,Set=set_config,Unload=unload,Connect=connect,
+        TriggerFlickTech=function()if flickTech then guarded("flick tech",flickTech.Begin)end end,
         CancelShot=function()
             lateCancel.Clear(false)
             state.CancelShotUntil=os.clock()+.6
@@ -4076,6 +4673,23 @@ local ok, err = xpcall(function()
     appearance=assert(loadstring(Sources.Appearance))()({Config=config,State=state,Connect=connect})
     set_config("InfiniteStamina",config.InfiniteStamina)
     env.AxisIllegalSoccer.Appearance=appearance
+    extensions=assert(loadstring(Sources.Extensions))()({Config=config,State=state,Modules=modules,Player=local_player,
+        Connect=connect,CanAct=can_act,OwnsBall=owns_ball,IsGoalkeeper=is_goalkeeper})
+    env.AxisIllegalSoccer.Extensions=extensions
+    flickTech=assert(loadstring(Sources.Tech))()({Config=config,State=state,Modules=modules,Player=local_player,Input=input_service,
+        CanAct=can_act,OwnsBall=owns_ball,IsGoalkeeper=is_goalkeeper,Prepare=function()
+            lateCancel.Clear(false)
+            if extensions then extensions.Suspend()end
+            state.ShotInput=nil state.AutoShot=false state.FeintActive=false state.FeintHoldUntil=nil
+            state.FeintReleaseInput=nil state.FlickPending=nil state.FlickVolley=false
+        end})
+    env.AxisIllegalSoccer.FlickTech=flickTech
+    spinShot=assert(loadstring(Sources.Spin))()({Config=config,State=state,Modules=modules,Player=local_player,
+        Root=local_root,CanAct=can_act,IsGoalkeeper=is_goalkeeper,Target=function()
+            if shot_redirect_enabled()or config.CurveShot or config.UnsavableShot or state.VolleyTarget
+                or config.FeintShot then return shot_target()end
+        end})
+    env.AxisIllegalSoccer.SpinShot=spinShot
     install_hooks()
     refresh_actors()
     refresh_items()
@@ -4092,7 +4706,13 @@ local ok, err = xpcall(function()
         end)
     end
     connect(run_service.Heartbeat,function(dt)
-        if state.Alive then guarded("late shot cancel",lateCancel.Step,dt)end
+        if state.Alive then
+            if flickTech then guarded("flick tech",function()
+                local ok,err=pcall(flickTech.Step)
+                if not ok then flickTech.Cleanup()error(err,0)end
+            end)end
+            if not state.FlickTechActive then guarded("late shot cancel",lateCancel.Step,dt)end
+        end
     end)
     local accumulator = 0
     local function mark_dribble(model,active)
@@ -4132,6 +4752,12 @@ local ok, err = xpcall(function()
         if ready("prediction", config.AutoGoalkeeper and .04 or .1) then guarded("prediction", update_prediction) end
         guarded("automation", automation_step)
     end)
+    run_service:BindToRenderStep("AxisIllegalSpinShot",Enum.RenderPriority.Last.Value-10,function()
+        if state.Alive and spinShot then
+            local ok,err=pcall(spinShot.Step)
+            if not ok then state.Errors["spin shoot"]=tostring(err)spinShot.Clear()end
+        end
+    end)
     local visual_elapsed=0
     connect(run_service.RenderStepped, function(dt)
         if not state.Alive then return end
@@ -4142,6 +4768,9 @@ local ok, err = xpcall(function()
         guarded("visuals", render_esp)
     end)
     connect(local_player.CharacterRemoving, function()
+        if spinShot then spinShot.Clear()end
+        if flickTech then flickTech.Cleanup()end
+        if extensions then extensions.Reset()end
         if state.TackleSteerCleanup then state.TackleSteerCleanup()end
         state.PendingTackleTarget=nil state.TackleDirection=nil
         lateCancel.Clear(false)
