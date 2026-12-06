@@ -1,4 +1,210 @@
 local Sources={
+    Appearance=[==[
+return function(context)
+    local players=game:GetService("Players")
+    local player=players.LocalPlayer
+    local config,state=context.Config,context.State
+    local controller={}
+    local generation=0
+    local active
+    local hidden={}
+    for _,object in ipairs(workspace.CurrentCamera:GetChildren())do
+        if object.Name=="AxisAppearance"then object:Destroy()end
+    end
+    local presets={
+        ["Baby Sponge"]={Outfit=5224580077942468},
+        ["Triple T"]={Outfit=5604556804819813},
+        ["Mega Skipper"]={Outfit=5175938875457362},
+        ["Chunky Triple T"]={Asset=74292470503949,Type=Enum.AccessoryType.Back},
+        ["Mama Coco Suit"]={Asset=125521988456587,Type=Enum.AccessoryType.Shirt,Layered=true},
+    }
+    local anchors={Head="NeckRigAttachment",UpperTorso="WaistRigAttachment",LowerTorso="RootRigAttachment",
+        LeftUpperArm="LeftShoulderRigAttachment",RightUpperArm="RightShoulderRigAttachment",
+        LeftLowerArm="LeftElbowRigAttachment",RightLowerArm="RightElbowRigAttachment",
+        LeftHand="LeftWristRigAttachment",RightHand="RightWristRigAttachment",
+        LeftUpperLeg="LeftHipRigAttachment",RightUpperLeg="RightHipRigAttachment",
+        LeftLowerLeg="LeftKneeRigAttachment",RightLowerLeg="RightKneeRigAttachment",
+        LeftFoot="LeftAnkleRigAttachment",RightFoot="RightAnkleRigAttachment"}
+    local function clear()
+        if active then active.Model:Destroy()active=nil end
+        for part,value in pairs(hidden)do
+            if part.Parent then part.LocalTransparencyModifier=value end
+        end
+        table.clear(hidden)
+    end
+    local function hide(parts)
+        for _,part in ipairs(parts)do
+            if part:IsA("BasePart")and(anchors[part.Name]or part:FindFirstAncestorOfClass("Accessory"))then
+                if hidden[part]==nil then hidden[part]=part.LocalTransparencyModifier end
+                part.LocalTransparencyModifier=1
+            end
+        end
+    end
+    function controller.Refresh()
+        generation+=1
+        local request=generation
+        clear()
+        if not config.CustomModel or not state.Alive then return end
+        local character=player.Character
+        local preset=presets[config.ModelPreset]
+        if not character or not preset then return end
+        task.spawn(function()
+            local model,description
+            local ok,err=pcall(function()
+                local humanoid=character:FindFirstChildOfClass("Humanoid")
+                assert(humanoid and humanoid.RigType==Enum.HumanoidRigType.R15,"Appearance requires an R15 character")
+                if preset.Outfit then
+                    description=players:GetHumanoidDescriptionFromOutfitIdAsync(preset.Outfit)
+                else
+                    description=humanoid:GetAppliedDescription()
+                    description:SetAccessories({},true)
+                    description:SetAccessories({{AssetId=preset.Asset,AccessoryType=preset.Type,IsLayered=preset.Layered==true,Order=1}},true)
+                end
+                model=players:CreateHumanoidModelFromDescriptionAsync(description,Enum.HumanoidRigType.R15)
+                description:Destroy()description=nil
+                if request~=generation or not state.Alive or player.Character~=character then return end
+                model.Name="AxisAppearance"
+                local generatedHumanoid=model:FindFirstChildOfClass("Humanoid")
+                if generatedHumanoid then generatedHumanoid:Destroy()end
+                for _,obj in ipairs(model:GetDescendants())do
+                    if obj:IsA("BasePart")then
+                        obj.Anchored=true obj.CanCollide=false obj.CanTouch=false obj.CanQuery=false obj.Massless=true
+                    elseif obj:IsA("LuaSourceContainer")or obj:IsA("BodyMover")or obj:IsA("Constraint")then obj:Destroy()end
+                end
+                local sourceHead=model:FindFirstChild("Head")
+                local liveHead=character:FindFirstChild("Head")
+                local sourceFoot=model:FindFirstChild("LeftFoot")
+                local liveFoot=character:FindFirstChild("LeftFoot")
+                if sourceHead and liveHead and sourceFoot and liveFoot then
+                    local height=math.abs(sourceHead.Position.Y-sourceFoot.Position.Y)+sourceHead.Size.Y/2+sourceFoot.Size.Y/2
+                    local target=math.abs(liveHead.Position.Y-liveFoot.Position.Y)+liveHead.Size.Y/2+liveFoot.Size.Y/2
+                    if height>.1 then model:ScaleTo(math.clamp(target/height,.1,10))end
+                end
+                local mappings={}
+                local body={}
+                local parents={UpperTorso="LowerTorso",Head="UpperTorso",
+                    LeftUpperArm="UpperTorso",RightUpperArm="UpperTorso",
+                    LeftLowerArm="LeftUpperArm",RightLowerArm="RightUpperArm",
+                    LeftHand="LeftLowerArm",RightHand="RightLowerArm",
+                    LeftUpperLeg="LowerTorso",RightUpperLeg="LowerTorso",
+                    LeftLowerLeg="LeftUpperLeg",RightLowerLeg="RightUpperLeg",
+                    LeftFoot="LeftLowerLeg",RightFoot="RightLowerLeg"}
+                local order={"LowerTorso","UpperTorso","Head","LeftUpperArm","LeftLowerArm","LeftHand",
+                    "RightUpperArm","RightLowerArm","RightHand","LeftUpperLeg","LeftLowerLeg","LeftFoot",
+                    "RightUpperLeg","RightLowerLeg","RightFoot"}
+                for _,name in ipairs(order)do
+                    local part=model:FindFirstChild(name)
+                    local target=character:FindFirstChild(name)
+                    assert(part and target,"Missing avatar limb: "..name)
+                    local parentName=parents[name]
+                    local entry={Part=part,Target=target}
+                    if parentName then
+                        local parent=model:FindFirstChild(parentName)
+                        local liveParent=character:FindFirstChild(parentName)
+                        local jointName=anchors[name]
+                        local a0=parent:FindFirstChild(jointName)
+                        local a1=part:FindFirstChild(jointName)
+                        local b0=liveParent:FindFirstChild(jointName)
+                        local b1=target:FindFirstChild(jointName)
+                        assert(a0 and a1 and b0 and b1,"Missing rig attachment: "..jointName)
+                        entry.Parent=parent entry.LiveParent=liveParent
+                        entry.C0=a0.CFrame entry.C1=a1.CFrame
+                        entry.LiveC0=b0.CFrame entry.LiveC1=b1.CFrame
+                        for _,joint in ipairs(part:GetChildren())do
+                            if joint:IsA("Motor6D")and joint.Part0==parent then entry.Motor=joint break end
+                        end
+                        if not entry.Motor then
+                            for _,joint in ipairs(parent:GetChildren())do
+                                if joint:IsA("Motor6D")and joint.Part1==part then entry.Motor=joint break end
+                            end
+                        end
+                        if not entry.Motor then
+                            local joint=Instance.new("Motor6D")
+                            joint.Name=jointName:gsub("RigAttachment","")
+                            joint.Part0=parent joint.Part1=part joint.C0=entry.C0 joint.C1=entry.C1
+                            joint.Parent=part entry.Motor=joint
+                        end
+                    end
+                    table.insert(mappings,entry)
+                    body[part]=true
+                end
+                for _,accessory in ipairs(model:GetChildren())do
+                    if accessory:IsA("Accessory")then
+                        local handle=accessory:FindFirstChild("Handle")
+                        local attachment=handle and handle:FindFirstChildWhichIsA("Attachment")
+                        local match
+                        if attachment then
+                            for part in pairs(body)do
+                                local found=part:FindFirstChild(attachment.Name)
+                                if found then match=found break end
+                            end
+                        end
+                        if handle and match then
+                            table.insert(mappings,{Part=handle,Source=match.Parent,Offset=match.CFrame*attachment.CFrame:Inverse()})
+                        elseif handle then error("Accessory attachment unavailable")end
+                    end
+                end
+                for _,obj in ipairs(model:GetDescendants())do
+                    if obj:IsA("JointInstance")then
+                        if not obj.Part0 or not obj.Part1 or obj.Part0.Name=="HumanoidRootPart"
+                            or not obj.Part0:IsDescendantOf(model)or not obj.Part1:IsDescendantOf(model)then obj:Destroy()end
+                    end
+                end
+                local root=model:FindFirstChild("HumanoidRootPart")
+                model.PrimaryPart=nil
+                if root then root:Destroy()end
+                for _,entry in ipairs(mappings)do
+                    if entry.Parent then
+                        local pose=(entry.LiveParent.CFrame*entry.LiveC0):ToObjectSpace(entry.Target.CFrame*entry.LiveC1).Rotation
+                        entry.Part.CFrame=entry.Parent.CFrame*entry.C0*pose*entry.C1:Inverse()
+                        if entry.Motor then entry.Motor.Transform=pose end
+                    elseif entry.Target then entry.Part.CFrame=entry.Target.CFrame
+                    else entry.Part.CFrame=entry.Source.CFrame*entry.Offset end
+                end
+                if request~=generation or not state.Alive or player.Character~=character then return end
+                local liveParts=character:GetDescendants()
+                active={Model=model,Character=character,Mappings=mappings,LiveParts=liveParts}
+                model.Parent=workspace.CurrentCamera
+                model=nil
+                state.Errors.appearance=nil
+            end)
+            if description then description:Destroy()end
+            if model then model:Destroy()end
+            if not ok and request==generation then state.Errors.appearance=tostring(err)clear()end
+        end)
+    end
+    function controller.Step()
+        if not active then return end
+        if player.Character~=active.Character or not config.CustomModel then controller.Refresh()return end
+        local camera=workspace.CurrentCamera
+        if not camera then return end
+        if active.Model.Parent~=camera then active.Model.Parent=camera end
+        local head=active.Character:FindFirstChild("Head")
+        local invisible=head and(camera.CFrame.Position-head.Position).Magnitude<1
+        for _,entry in ipairs(active.Mappings)do
+            if entry.Parent then
+                local pose=(entry.LiveParent.CFrame*entry.LiveC0):ToObjectSpace(entry.Target.CFrame*entry.LiveC1).Rotation
+                entry.Part.CFrame=entry.Parent.CFrame*entry.C0*pose*entry.C1:Inverse()
+                if entry.Motor then entry.Motor.Transform=pose end
+            elseif entry.Target then entry.Part.CFrame=entry.Target.CFrame
+            else entry.Part.CFrame=entry.Source.CFrame*entry.Offset end
+            entry.Part.LocalTransparencyModifier=invisible and 1 or 0
+        end
+        hide(active.LiveParts)
+    end
+    function controller.Cleanup()generation+=1 clear()end
+    context.Connect(player.CharacterAdded,function(character)
+        task.spawn(function()
+            character:WaitForChild("Humanoid",10)
+            character:WaitForChild("LeftFoot",10)
+            if state.Alive and player.Character==character then controller.Refresh()end
+        end)
+    end)
+    context.Connect(player.CharacterRemoving,function()controller.Cleanup()end)
+    controller.Refresh()
+    return controller
+end
+]==],
     UI=[=[
 return function(context)
     local config=context.Config
@@ -47,7 +253,7 @@ return function(context)
     local controls={}
     local bindsReady=false
     local bound={ShotAimbot=true,AutoGoalkeeper=true,BallMagnet=true,SpeedBoost=true,ItemAimbot=true,
-        LateShotCancel=true,AutoPlay=true,AutoFlick=true,AutoBicycle=true,TackleSpeed=true,IgnoreCorrections=true,HazardShield=true}
+        LateShotCancel=true,AutoPlay=true,AutoFlick=true,AutoBicycle=true,AutoTackle=true,TackleSpeed=true,IgnoreCorrections=true,HazardShield=true}
     local function toggle(section,key,name,color)
         local control=section:Toggle({Name=name,Flag="IS_"..key,Default=config[key],Callback=function(value)context.Set(key,value)end})
         controls[key]=control
@@ -87,6 +293,7 @@ return function(context)
     toggle(shots,"CurveShot","Curve shot")
     dropdown(shots,"CurveSide","Curve side",{"Auto","Mine","Left","Right"})
     toggle(shots,"LateShotCancel","Late shot cancel")
+    dropdown(shots,"LateCancelMode","Cancel mode",{"Legit","Blatant"})
     slider(shots,"LateCancelMargin","Cancel safety (ms)",10,100,5)
     toggle(shots,"FeintShot","Feint shot")
     slider(shots,"FeintChance","Feint chance (%)",0,100)
@@ -127,10 +334,12 @@ return function(context)
     slider(tricks,"AutoFlickRange","Auto flick range",4,20,1)
     local defense=combat:Section({Name="Defense",Side=1})
     toggle(defense,"TackleAimbot","Tackle aim")
+    toggle(defense,"TackleClosest","Target closest opponent")
     toggle(defense,"AutoTackle","Auto tackle")
+    dropdown(defense,"TackleMode","Tackle mode",{"Legit","Blatant"})
     slider(defense,"TackleRange","Tackle range",5,27)
-    toggle(defense,"TackleSpeed","Tackle speed")
-    slider(defense,"TackleSpeedMultiplier","Tackle multiplier",1,1.5,.05)
+    toggle(defense,"TackleSpeed","Tackle boost")
+    slider(defense,"TackleSpeedMultiplier","Boost multiplier",1,1.5,.05)
     toggle(defense,"AutoDribble","Auto dribble")
     slider(defense,"DribbleRange","Dribble range",5,25)
     local keeper=combat:Section({Name="Goalkeeper",Side=2})
@@ -213,6 +422,9 @@ return function(context)
     slider(possession,"MagnetRange","Range",4,24)
     slider(possession,"MagnetStealRange","Steal distance",2,5,.1)
     slider(possession,"MagnetCooldown","Cooldown",.3,2,.1)
+    local appearanceSection=utility:Section({Name="Appearance",Side=1})
+    toggle(appearanceSection,"CustomModel","Custom model")
+    dropdown(appearanceSection,"ModelPreset","Preset",{"Baby Sponge","Triple T","Mega Skipper","Chunky Triple T","Mama Coco Suit"})
     local automation=utility:Section({Name="Automation",Side=2})
     toggle(automation,"AutoPlay","Auto play")
     local hazards=utility:Section({Name="Hazards",Side=1})
@@ -570,6 +782,7 @@ local storage = game:GetService("ReplicatedStorage")
 local player_gui = local_player:WaitForChild("PlayerGui")
 local gui_parent = player_gui
 local library, window
+local appearance
 local player_visuals
 local ui_controls = {}
 
@@ -588,6 +801,7 @@ local state = {
     Version = "1.0.0",
 }
 local config = {
+    CustomModel=false,ModelPreset="Baby Sponge",
     KeeperAntiRedirect=true,
     SpeedBoost=false,SpeedMultiplier=1.3,AntiRagdoll=false,MagnetCooldown=.7,ShotMargin=2.5,
     PlayerNames=false,PlayerHealth=false,PlayerDistance=false,PlayerSkeletons=false,SkeletonThickness=1.2,
@@ -599,12 +813,12 @@ local config = {
     ShotAimbot = false, ShotPlacement = "Auto", ShotRandomizer = false, TargetPost = "Automatic", ShootRange = 400,
     SuperchargeRange = 400, VolleyShotRange = 400, ShotTypes = {"Ground"}, ShotBoost = false, ShotBoostMultiplier = 1.5,
     UnsavableShot = false, PerfectCharge = false, AutoPass = false, SafePass = false, PassClearance = 7,
-    LateShotCancel=false,LateCancelMargin=30,
+    LateShotCancel=false, LateCancelMode="Legit",LateCancelMargin=30,
     CurveShot = false, CurveSide = "Auto", FeintShot = false, FeintChance = 50, FeintTime = 1, FeintDelay = true, FeintMode = "Legit", FlickShot = false, KeeperAutoTackle = false, KeeperTackleRange = 12,
     KeeperDiveOnContact = true, KeeperDiveRange = 10, KeeperAutoPosition = false, KeeperArcDepth = 6,
     AutoVolley = false, AutoVolleyRange = 80, TackleAimbot = false, AutoTackle = false,
     AutoBicycle = false, BicycleRange = 80, AutoFlick = false, AutoFlickRange = 10,
-    TackleSpeed = false, TackleSpeedMultiplier = 1.5,
+    TackleClosest = false, TackleMode = "Legit", TackleSpeed = false, TackleSpeedMultiplier = 1.5,
     AutoDribble = false, AutoGoalkeeper = false, KeeperClearAimbot = false,
     AutoCallForPass = false, AutoSprint = false, InfiniteStamina = false,
     NoBallSlowdown = false, FullSpeedCharge = false, BallMagnet = false,
@@ -646,6 +860,8 @@ if isfile and readfile and isfile(autosave_path)then
         end
     end
 end
+
+config.CustomModel=false
 
 local function connect(signal, callback)
     local connection = signal:Connect(callback)
@@ -696,6 +912,7 @@ local modules = {
     DodgeAction = module("Modules.Actions.Dodge"),
     SlideTackle = module("Modules.Actions.SlideTackle"),
     Tackle = module("Client.Gameplay.Actions.SlideTackleInput"),
+    TurnControl = module("Client.Gameplay.Player.TurnControl"),
     Call = module("Client.Gameplay.Actions.CallForPass"),
     Sprint = module("Client.Gameplay.Player.Sprint"),
     Movement = module("Client.Gameplay.Player.Movement"),
@@ -1243,7 +1460,23 @@ local function tackle_intercept(root,enemy)
             end
         end
     end
+    if not best and config.TackleMode=="Blatant"then best=flat(position+velocity*.2-root.Position)end
     return best,bestTime
+end
+
+local function tackle_steering(root,enemy,elapsed)
+    local constants=modules.SlideTackle.Constants
+    local endAt=constants.HitboxDelaySeconds+constants.HitboxSeconds+(constants.CounterHitGraceSeconds or 0)
+    if not state.Alive or config.TackleMode~="Blatant"or elapsed>endAt or owns_ball()
+        or not enemy or enemy.Friendly or not enemy.Root.Parent or not enemy.Character.Parent
+        or enemy.Character:GetAttribute("Ragdolled")then return nil end
+    local owner=modules.Renderer.GetOwnedUserId()
+    if owner and owner~=enemy.UserId and not enemy.ClosestTackle then return nil end
+    if elapsed>=constants.HitboxDelaySeconds and modules.SlideTackle.IsInsideHitbox(root,enemy.Root.Position)then return nil end
+    local velocity=enemy.Root.AssemblyLinearVelocity
+    if velocity.Magnitude>45 then velocity=velocity.Unit*45 end
+    local lead=math.clamp(constants.HitboxDelaySeconds-elapsed,.03,.2)
+    return flat(enemy.Root.Position+velocity*lead-root.Position)
 end
 
 local function item_target()
@@ -1382,7 +1615,7 @@ local function begin_shot_feint()
     state.FeintActive=config.FeintShot and within_shoot_range()and prepared==true
     state.FeintRealTarget=state.FeintActive and(state.ShotTarget or select_shot())or nil
     state.FeintStartedAt=os.clock()
-    state.FeintPath=nil state.FeintBaseAim=nil state.FeintBaseTarget=nil
+    state.FeintPath=nil state.FeintBaseAim=nil state.FeintBaseTarget=nil state.FeintBlatantAim=nil
     if state.FeintActive then
         local index=feint_random:NextInteger(1,#feint_patterns-(state.LastFeintPattern and 1 or 0))
         if state.LastFeintPattern and index>=state.LastFeintPattern then index+=1 end
@@ -2011,6 +2244,23 @@ local function feint_aim(original)
     if not config.FeintShot or not state.FeintActive or state.FeintCommitted or not state.FeintPath then return nil end
     local target=state.FeintRealTarget or state.ShotTarget
     if not target then return nil end
+    if(state.ActiveFeintMode or config.FeintMode)=="Blatant"then
+        local goal=state.TargetGoal or goal_for(false)
+        local mouth=goal and get_mouth(goal)
+        if not mouth then return nil end
+        if not state.FeintBlatantAim then
+            local real=safe_shot_target(target,mouth)
+            local lateral=(real-mouth.PlanePosition):Dot(mouth.Lateral)
+            local side=lateral>=0 and -1 or 1
+            local width=math.max(0,mouth.HalfWidth-shot_clearance())
+            local position=mouth.PlanePosition+mouth.Lateral*side*math.max(width*.7,math.abs(lateral)*.7)
+            local fake=safe_shot_target(Vector3.new(position.X,real.Y,position.Z),mouth)
+            local aim=solve_shot(fake,nil,false,original)
+            if not aim then return nil end
+            state.FeintBlatantAim=table.clone(aim)
+        end
+        return table.clone(state.FeintBlatantAim)
+    end
     if not state.FeintBaseAim then
         local aim=solve_shot(target,nil,false,original)
         if not aim then return nil end
@@ -2022,12 +2272,7 @@ local function feint_aim(original)
     for i=2,#path do if progress<=path[i].At then a,b=path[i-1],path[i]break end end
     local alpha=math.clamp((progress-a.At)/math.max(.001,b.At-a.At),0,1)
     alpha=alpha*alpha*(3-2*alpha)
-    local offset
-    if(state.ActiveFeintMode or config.FeintMode)=="Blatant"then
-        offset=progress<.7 and a.Offset or Vector2.zero
-    else
-        offset=a.Offset:Lerp(b.Offset,alpha)
-    end
+    local offset=a.Offset:Lerp(b.Offset,alpha)
     if progress>=1 then offset=Vector2.zero end
     local aim=state.FeintBaseAim
     local frame=CFrame.lookAt(Vector3.zero,aim.Direction)*CFrame.Angles(math.rad(offset.Y*14),math.rad(offset.X*24),0)
@@ -2186,9 +2431,9 @@ local lateCancel=(function()
     end
     function controller.Queue(input,processed)
         if processed or state.AutomaticDribble or state.LateCancelExecuting or not config.LateShotCancel or is_goalkeeper()or not owns_ball()
-            or feinted or not modules.ClientShoot.IsCharging()or modules.Dodge.IsDribbling()
-            or not modules.Controls.IsInput("Dribble",input)or not can_act()
-            or modules.Controls.IsOnCooldown("Dribble")then return false end
+            or feinted or not modules.ClientShoot.IsCharging()
+            or(input and not modules.Controls.IsInput("Dribble",input))or not can_act()
+            or(config.LateCancelMode~="Blatant"and(modules.Dodge.IsDribbling()or modules.Controls.IsOnCooldown("Dribble")))then return false end
         if pending then return true end
         local character=local_player.Character
         local progress=math.clamp(modules.ClientShoot.GetFullChargeProgress()or 0,0,1)
@@ -2196,7 +2441,7 @@ local lateCancel=(function()
         local margin=math.max(math.clamp(config.LateCancelMargin or 30,10,100)/1000,math.min(lastFrame,.05))
         local remaining=math.max(0,constants.MaximumChargeSeconds*(1-progress)+(constants.FullChargeGraceSeconds or 0)-margin)
         if state.FeintActive and state.FeintHoldUntil then remaining=math.max(remaining,state.FeintHoldUntil-os.clock()-margin)end
-        pending={Input=input,Character=character,Generation=generation,Deadline=os.clock()+remaining}
+        pending={Input=input,Character=character,Generation=generation,Deadline=os.clock()+remaining,Mode=config.LateCancelMode}
         state.LateCancelPending=true
         return true
     end
@@ -2212,11 +2457,12 @@ local lateCancel=(function()
         hadBall=hasBall
         if pending then return true end
         if not hasBall or feinted or not state.Alive then return false end
+        if config.LateCancelMode=="Blatant"then return controller.Queue(nil,false)end
         local input=modules.Controls.CreateInput("Dribble")
         return input and controller.Queue(input,false)or false
     end
     function controller.EndDribble(input)
-        if not state.LateCancelExecuting and pending and(pending.Input==input or modules.Controls.IsInput("Dribble",input))then return true end
+        if not state.LateCancelExecuting and pending and pending.Mode~="Blatant"and(pending.Input==input or modules.Controls.IsInput("Dribble",input))then return true end
         return false
     end
     function controller.Step(dt)
@@ -2230,7 +2476,15 @@ local lateCancel=(function()
         if not can_act()then controller.Clear(true)return end
         if os.clock()<queued.Deadline then return end
         state.LateCancelExecuting=true
-        local ok,started=pcall(dribble_tap)
+        local ok,started
+        if queued.Mode=="Blatant"then
+            ok,started=pcall(function()
+                modules.ClientShoot.CancelCharge()
+                return not modules.ClientShoot.IsCharging()
+            end)
+        else
+            ok,started=pcall(dribble_tap)
+        end
         state.LateCancelExecuting=false
         if not ok then state.Errors["late shot cancel"]=tostring(started)return end
         if not started then return end
@@ -2493,20 +2747,92 @@ local function install_hooks()
             return original(speed, has_ball)
         end
     end)
+    for _,name in {"GetDistance","GetStartupDashDistance"}do
+        patch(modules.SlideTackle,name,function(original)
+            return function(character,...)
+                local distance=original(character,...)
+                if character==local_player.Character and config.TackleSpeed then
+                    distance*=math.clamp(config.TackleSpeedMultiplier,1,1.5)
+                end
+                return distance
+            end
+        end)
+    end
+    patch(modules.SlideTackle,"Run",function(original)
+        return function(root,direction,options,...)
+            local target=state.PendingTackleTarget
+            local cleanup
+            if root==local_root()and target and config.TackleMode=="Blatant"and type(options)=="table"then
+                if state.TackleSteerCleanup then state.TackleSteerCleanup()end
+                options=table.clone(options)
+                local getDirection,finish=options.GetDirection,options.Finish
+                local started=os.clock()
+                local active=true
+                local function clear()
+                    if not active then return end
+                    active=false
+                    pcall(modules.TurnControl.ReleaseAutoRotate,"AxisTackleAim")
+                    if state.TackleSteerCleanup==clear then state.TackleSteerCleanup=nil end
+                end
+                cleanup=clear
+                state.TackleSteerCleanup=clear
+                local duration=modules.SlideTackle.Constants.HitboxDelaySeconds
+                    +modules.SlideTackle.Constants.HitboxSeconds
+                    +(modules.SlideTackle.Constants.CounterHitGraceSeconds or 0)
+                task.delay(duration+.05,clear)
+                options.GetDirection=function(...)
+                    local native=direction
+                    if getDirection then
+                        local ok,value=pcall(getDirection,...)
+                        if ok and typeof(value)=="Vector3"and value.Magnitude>.001 then native=value
+                        elseif not ok then state.Errors["native tackle direction"]=tostring(value)clear()end
+                    end
+                    if not active then return native end
+                    local ok,forced=pcall(tackle_steering,root,target,os.clock()-started)
+                    if ok and typeof(forced)=="Vector3"and forced.Magnitude>.001
+                        and forced.X==forced.X and forced.Y==forced.Y and forced.Z==forced.Z then
+                        return forced.Unit
+                    end
+                    if not ok then state.Errors["tackle steering"]=tostring(forced)end
+                    clear()
+                    return native
+                end
+                options.Finish=function(...)
+                    clear()
+                    if finish then return finish(...)end
+                end
+                local ok,initial=pcall(tackle_steering,root,target,0)
+                if ok and typeof(initial)=="Vector3"and initial.Magnitude>.001 then direction=initial.Unit end
+            end
+            local result=table.pack(pcall(original,root,direction,options,...))
+            if not result[1]then
+                if cleanup then cleanup()end
+                error(result[2],0)
+            end
+            return table.unpack(result,2,result.n)
+        end
+    end)
     patch(modules.Tackle, "HandleInputBegan", function(original)
         return function(input, processed)
             local root = local_root()
-            if (state.AutomaticTackleDirection or config.TackleAimbot or (config.KeeperAutoTackle and is_goalkeeper())) and root and not processed and modules.Controls.IsInput("Tackle", input) then
-                local owner = modules.Renderer.GetOwnedUserId()
-                local enemy = enemy_near(root.Position, config.TackleRange + 8)
-                for _, actor in state.Actors do
-                    if actor.UserId == owner and not actor.Friendly then enemy = actor break end
+            if (state.AutomaticTackleDirection or config.TackleAimbot or config.TackleClosest or (config.KeeperAutoTackle and is_goalkeeper())) and root and not processed and modules.Controls.IsInput("Tackle", input) then
+                local closest=config.TackleClosest and not state.AutomaticTackleDirection
+                local range=is_goalkeeper()and config.KeeperTackleRange or config.TackleRange
+                local enemy=enemy_near(root.Position,closest and range or config.TackleRange+8)
+                if closest then
+                    if enemy then enemy=table.clone(enemy)enemy.ClosestTackle=true end
+                else
+                    local owner=modules.Renderer.GetOwnedUserId()
+                    for _,actor in state.Actors do
+                        if actor.UserId==owner and not actor.Friendly then enemy=actor break end
+                    end
                 end
+                state.PendingTackleTarget=enemy
                 state.TackleDirection = state.AutomaticTackleDirection or tackle_intercept(root,enemy)
                     or(enemy and flat(enemy.Root.Position+enemy.Root.AssemblyLinearVelocity*.1-root.Position))
             end
             local result = table.pack(pcall(original, input, processed))
-            state.TackleDirection = nil
+            state.TackleDirection = nil state.PendingTackleTarget=nil
             if not result[1] then error(result[2], 0) end
             return table.unpack(result, 2, result.n)
         end
@@ -3054,7 +3380,15 @@ local function likely_redirect_receiver(current,boundary,crossing,now,defendedGo
         if not actor.Friendly and actor.UserId~=kicker and actor.Root.Parent
             and actor.Character.Parent and not actor.Character:GetAttribute("Ragdolled")then
             local distance=(actor.Root.Position-current.Position).Magnitude
-            if distance<current.Velocity.Magnitude*horizon+8 then receivers[#receivers+1]={Actor=actor,Hitbox=modules.Receiving.GetReceiveHitbox(actor.Character)} end
+            if distance<current.Velocity.Magnitude*horizon+16 then
+                local queryRoot=modules.Receiving.GetCharacterRoot(actor.Character)or actor.Root
+                local boxes={modules.Receiving.GetReceiveHitbox(actor.Character)}
+                if modules.Hitboxes.Kick then boxes[#boxes+1]=modules.Hitboxes.Kick end
+                for index,box in ipairs(boxes)do
+                    boxes[index]={Size=box.Size+Vector3.new(8,4,8),CFrameOffset=box.CFrameOffset,Shape=box.Shape}
+                end
+                receivers[#receivers+1]={Actor=actor,Root=queryRoot,Hitboxes=boxes}
+            end
         end
     end
     local found
@@ -3070,14 +3404,16 @@ local function likely_redirect_receiver(current,boundary,crossing,now,defendedGo
             local firstAlpha
             for _,receiver in receivers do
                 local actor=receiver.Actor
-                local velocity=actor.Root.AssemblyLinearVelocity
+                local velocity=receiver.Root.AssemblyLinearVelocity
                 if velocity.Magnitude>35 then velocity=velocity.Unit*35 end
                 local before=previous-velocity*math.min(elapsed-step,.5)
                 local after=sample.Position-velocity*math.min(elapsed,.5)
-                local alpha=modules.Hitboxes.GetSegmentEnterAlpha(actor.Root,receiver.Hitbox,before,after)
-                if alpha and(not firstAlpha or alpha<firstAlpha)then
-                    firstAlpha=alpha
-                    found={UserId=actor.UserId,Time=now+elapsed-step+step*alpha,Position=previous+segment*alpha}
+                for _,box in receiver.Hitboxes do
+                    local alpha=modules.Hitboxes.GetSegmentEnterAlpha(receiver.Root,box,before,after)
+                    if alpha and(not firstAlpha or alpha<firstAlpha)then
+                        firstAlpha=alpha
+                        found={UserId=actor.UserId,Time=now+elapsed-step+step*alpha,Position=previous+segment*alpha,Kicker=kicker,Velocity=current.Velocity,Root=receiver.Root}
+                    end
                 end
             end
             if found then break end
@@ -3105,13 +3441,13 @@ local function keeper_step()
     end
     if carrier then state.Crossing=nil end
     if carrier then
-        state.LastBallCarrier=carrier state.RedirectPrediction=nil
+        state.LastBallCarrier=carrier state.RedirectPrediction=nil state.RedirectContact=nil
     end
     if state.RedirectReceiverUntil and os.clock()>state.RedirectReceiverUntil then
         state.RedirectReceiver=nil state.RedirectReceiverUntil=nil
     end
-    local contactDelay=(state.KeeperInterceptedAt and os.clock()-state.KeeperInterceptedAt<1)and 1 or .35
-    if config.KeeperDiveOnContact and not(config.KeeperAntiRedirect and state.RedirectReceiver==carrier)and carrier and os.clock()-(state.KeeperCarrierSince or 0)>=contactDelay
+    local contactDelay=.08
+    if config.KeeperDiveOnContact and carrier and os.clock()-(state.KeeperCarrierSince or 0)>=contactDelay
         and not modules.Dive.IsDiveConstraintActive(root)
         and not modules.Tackle.IsSlideTackling()then
         local zone=goal.Parent and goal.Parent:FindFirstChild("Goalkeeper")
@@ -3120,7 +3456,6 @@ local function keeper_step()
         for _,actor in ipairs(state.Actors)do
             if actor.UserId==carrier and not actor.Friendly and actor.Root.Parent and actor.Character.Parent
                 and not actor.Character:GetAttribute("Ragdolled")
-                and not(config.KeeperAntiRedirect and modules.ActionCharge.IsCharging({Character=actor.Character}))
                 and (not ball or (ball-actor.Root.Position).Magnitude<=6)then
                 local predicted=actor.Root.Position+actor.Root.AssemblyLinearVelocity*config.KeeperContactLead
                 local inside=false
@@ -3143,26 +3478,37 @@ local function keeper_step()
         if nearest then
             local direction=flat(nearest-root.Position)
             if direction and os.clock()>=(state.KeeperNextDiveAt or 0)then
-                attempt_keeper_dive(direction)
-                return true
+                return attempt_keeper_dive(direction)
             end
         end
     end
-    if carrier or not crossing then return keeper_position_step(root,goal,mouth,carrier)end
+    if carrier then return keeper_position_step(root,goal,mouth,carrier)end
     local ball_state,boundary=modules.Renderer.GetAuthoritativeMovementState()
     local now=modules.Clock.GetSmoothedServerTime()
     if not ball_state or not boundary or modules.Renderer.GetOwnedUserId()then state.Crossing=nil return false end
     local current=modules.Physics.GetStateAtTime(ball_state,now,boundary)
-    if not current or current.Velocity:Dot(mouth.Forward)>=-.1 then state.Crossing=nil return false end
+    if not current then state.Crossing=nil return false end
     local receiver=guarded("redirect prediction",likely_redirect_receiver,current,boundary,crossing,now,goal)
+    local watched=state.RedirectContact
+    local kicker=current.LastKickerUserId or state.LastBallCarrier
+    if not receiver and config.KeeperAntiRedirect and watched and watched.Kicker==kicker
+        and now>=watched.Time-.06 and now<=watched.Time+.1
+        and watched.Root.Parent and(current.Position-watched.Root.Position).Magnitude<=16
+        and current.Velocity.Magnitude>1 and watched.Velocity.Magnitude>1
+        and current.Velocity.Unit:Dot(watched.Velocity.Unit)>.94 then
+        receiver=watched
+    end
     if receiver then
+        state.RedirectContact=receiver
         state.RedirectReceiver=receiver.UserId
         state.RedirectReceiverUntil=os.clock()+.18
         state.MoveDirection=nil state.DiveDirection=nil
         state.KeeperPositionDirection=nil state.KeeperPositionMoving=false
         return false
     end
-    state.RedirectReceiver=nil
+    state.RedirectReceiver=nil state.RedirectReceiverUntil=nil state.RedirectContact=nil
+    if not crossing then return keeper_position_step(root,goal,mouth,nil)end
+    if current.Velocity:Dot(mouth.Forward)>=-.1 then state.Crossing=nil return false end
     local remaining=crossing.Time-modules.Clock.GetSmoothedServerTime()
     if remaining<=0 then state.Crossing=nil return false end
     local delta=crossing.Position-root.Position
@@ -3333,10 +3679,6 @@ local function automation_step()
             state.OriginalBallSkin=nil
         end
     end
-    local tackle_scale=config.TackleSpeed and not is_goalkeeper()
-        and math.clamp(config.TackleSpeedMultiplier,1,1.5) or 1
-    tackle_constants.Distance=original_tackle_distance*tackle_scale
-    tackle_constants.StartupDashDistance=original_tackle_dash*tackle_scale
     if state.MagnetStealInput and (not config.BallMagnet or owns_ball()
         or not modules.ClientShoot.IsCharging()or os.clock()>=(state.MagnetStealReleaseAt or 0))then
         local input=state.MagnetStealInput
@@ -3606,8 +3948,10 @@ end
 local function unload()
     if not state.Alive then return end
     lateCancel.Clear(true)
+    if appearance then appearance.Cleanup()end
     state.Alive = false
     if state.MouseUnlockCleanup then state.MouseUnlockCleanup()state.MouseUnlockCleanup=nil end
+    if state.TackleSteerCleanup then state.TackleSteerCleanup()state.TackleSteerCleanup=nil end
     if state.MobileGui then state.MobileGui:Destroy()state.MobileGui=nil end
     if library and library.FlushAutosave then pcall(function()library:FlushAutosave()end)end
     if state.SkinBallId then pcall(modules.Renderer.SetSkin,state.SkinBallId,state.OriginalBallSkin)end
@@ -3642,7 +3986,12 @@ end
 
 local function set_config(key,value)
     config[key]=value
+    if appearance and(key=="CustomModel"or key=="ModelPreset")then appearance.Refresh()end
     if key=="LateShotCancel"and not value then lateCancel.Clear(true)end
+    if key=="TackleMode"or(key=="TackleClosest"and not value)or(key=="TackleAimbot"and not value)or(key=="AutoTackle"and not value)then
+        if state.TackleSteerCleanup then state.TackleSteerCleanup()end
+        state.TackleDirection=nil state.PendingTackleTarget=nil
+    end
     if key=="AutoPlay" then
         local bundled={"BallMagnet","AutoDribble","AutoPass","AutoTackle","AutoSprint",
             "ShotAimbot","PerfectCharge","AutoVolley","SpeedBoost"}
@@ -3674,6 +4023,9 @@ local function set_config(key,value)
     if key=="AutoGoalkeeper"and not value then
         state.DiveDirection=nil state.MoveDirection=nil
         state.KeeperPositionDirection=nil state.KeeperPositionMoving=false
+    end
+    if key=="KeeperAntiRedirect"and not value then
+        state.RedirectContact=nil state.RedirectReceiver=nil state.RedirectReceiverUntil=nil state.RedirectPrediction=nil
     end
     if key=="KeeperAutoPosition"and not value then
         state.MoveDirection=nil state.KeeperPositionDirection=nil
@@ -3719,7 +4071,11 @@ env.AxisIllegalSoccer={
 
 local ok, err = xpcall(function()
     build_ui()
+    config.CustomModel=false
+    if ui_controls.CustomModel then ui_controls.CustomModel:Set(false)end
+    appearance=assert(loadstring(Sources.Appearance))()({Config=config,State=state,Connect=connect})
     set_config("InfiniteStamina",config.InfiniteStamina)
+    env.AxisIllegalSoccer.Appearance=appearance
     install_hooks()
     refresh_actors()
     refresh_items()
@@ -3779,12 +4135,15 @@ local ok, err = xpcall(function()
     local visual_elapsed=0
     connect(run_service.RenderStepped, function(dt)
         if not state.Alive then return end
+        if appearance then guarded("appearance",appearance.Step)end
         visual_elapsed+=dt
         if mobile_device and visual_elapsed<1/30 then return end
         visual_elapsed=0
         guarded("visuals", render_esp)
     end)
     connect(local_player.CharacterRemoving, function()
+        if state.TackleSteerCleanup then state.TackleSteerCleanup()end
+        state.PendingTackleTarget=nil state.TackleDirection=nil
         lateCancel.Clear(false)
         state.ShotInput, state.PassInput, state.PassTarget, state.PassPoint = nil, nil, nil, nil
         state.VolleyTarget,state.VolleyGoal=nil,nil
