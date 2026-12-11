@@ -1,4 +1,199 @@
 local Sources={
+    FeintStyles=[==[
+return function(context)
+    local config,state=context.Config,context.State
+    local random=context.Random
+    local styles={}
+    local prepared,session
+    local modes={"Legit","Blatant","Semi Legit","Wall Flick","Pass Feint"}
+    local flags={Legit="FeintPoolLegit",Blatant="FeintPoolBlatant",["Semi Legit"]="FeintPoolSemiLegit",
+        ["Wall Flick"]="FeintPoolWall",["Pass Feint"]="FeintPoolPass"}
+    local function validVector(value)
+        return typeof(value)=="Vector3"and value.X==value.X and value.Y==value.Y and value.Z==value.Z
+            and value.Magnitude<1e6
+    end
+    local function pickTeammate(root,mouth)
+        local side=(root.Position-mouth.PlanePosition):Dot(mouth.Lateral)
+        local best,score
+        for _,actor in ipairs(state.Actors or {})do
+            if actor.Friendly and actor.UserId~=context.Player.UserId and actor.Root.Parent and actor.Character.Parent
+                and not actor.Character:GetAttribute("Ragdolled")then
+                local delta=actor.Root.Position-root.Position
+                local distance=delta.Magnitude
+                if distance>=7 and distance<=math.max(30,config.PassRange or 100)then
+                    local lateral=(actor.Root.Position-mouth.PlanePosition):Dot(mouth.Lateral)
+                    local opposite=side*lateral<0 and 1 or 0
+                    local forward=(actor.Root.Position-root.Position):Dot(-mouth.Forward)
+                    local value=opposite*50+math.min(math.abs(lateral-side),45)*.5-distance*.08+math.clamp(forward,-25,25)*.1
+                    if not score or value>score then best,score=actor,value end
+                end
+            end
+        end
+        return best
+    end
+    function styles.Clear()
+        prepared,session=nil,nil
+        state.ActiveFeintMode=nil state.FeintStyleTarget=nil state.FeintStyleTeammate=nil
+    end
+    function styles.Prepare()
+        prepared,session=nil,nil
+        state.FeintStyleTarget=nil state.FeintStyleTeammate=nil state.ActiveFeintMode=nil
+        local root=context.Root()
+        local goal=context.Goal()
+        local mouth=goal and context.Mouth(goal)
+        if not root or not mouth then return nil end
+        local teammate=pickTeammate(root,mouth)
+        local available={}
+        if config.FeintRandomizer then
+            for _,mode in ipairs(modes)do
+                if config[flags[mode]]and(mode~="Pass Feint"or teammate)then available[#available+1]=mode end
+            end
+        else
+            for _,mode in ipairs(modes)do
+                if config.FeintMode==mode and(mode~="Pass Feint"or teammate)then available[1]=mode break end
+            end
+        end
+        if #available==0 then return nil end
+        local mode=available[random:NextInteger(1,#available)]
+        prepared={Mode=mode,Goal=goal,Mouth=mouth,Teammate=mode=="Pass Feint"and teammate or nil}
+        return mode
+    end
+    function styles.Begin()
+        if not prepared and not styles.Prepare()then return nil end
+        local plan=prepared prepared=nil
+        session=plan
+        plan.Lead=math.clamp(context.Lead and context.Lead()or 0,0,.2)
+        state.ActiveFeintMode=plan.Mode
+        if plan.Mode=="Legit"or plan.Mode=="Blatant"then return plan.Mode end
+        local root=context.Root()
+        if not root then styles.Clear()return nil end
+        local mouth=plan.Mouth
+        local target=state.FeintRealTarget or state.ShotTarget
+        if not validVector(target)then styles.Clear()return nil end
+        target=context.SafeTarget(target,mouth)
+        local fake
+        if plan.Mode=="Wall Flick"then
+            local lateral=(root.Position-mouth.PlanePosition):Dot(mouth.Lateral)
+            if math.abs(lateral)<.1 then lateral=(target-mouth.PlanePosition):Dot(mouth.Lateral)end
+            local side=lateral>=0 and 1 or -1
+            local width=math.max(0,mouth.HalfWidth-context.Clearance())
+            target=context.SafeTarget(Vector3.new(mouth.PlanePosition.X,target.Y,mouth.PlanePosition.Z)+mouth.Lateral*side*width*.85,mouth)
+            local depth=math.abs((root.Position-mouth.PlanePosition):Dot(mouth.Forward))
+            fake=mouth.PlanePosition+mouth.Lateral*side*(mouth.HalfWidth+math.max(10,mouth.HalfWidth*.65))
+                +mouth.Forward*math.clamp(depth*.15,5,20)
+            fake=Vector3.new(fake.X,math.clamp(root.Position.Y+1,mouth.BottomY+1,mouth.TopY),fake.Z)
+            if context.WallTarget then fake=context.WallTarget(root,fake)or fake end
+            plan.Side=side
+        elseif plan.Mode=="Pass Feint"then
+            local actor=plan.Teammate
+            if not actor or not actor.Root.Parent or not actor.Character.Parent then styles.Clear()return nil end
+            local lead=plan.Lead
+            fake=actor.Root.Position+actor.Root.AssemblyLinearVelocity*math.min(lead+.08,.28)
+            state.FeintStyleTeammate=actor.UserId
+        else
+            local lateral=(target-mouth.PlanePosition):Dot(mouth.Lateral)
+            local side=lateral>=0 and -1 or 1
+            local width=math.max(0,mouth.HalfWidth-context.Clearance())
+            fake=context.SafeTarget(Vector3.new(mouth.PlanePosition.X,target.Y,mouth.PlanePosition.Z)
+                +mouth.Lateral*side*math.max(width*.7,math.abs(lateral)*.7),mouth)
+        end
+        plan.Target,plan.Fake=target,fake
+        state.FeintRealTarget=target state.FeintStyleTarget=target
+        return plan.Mode
+    end
+    local function smooth(t)t=math.clamp(t,0,1)return t*t*(3-2*t)end
+    local function blend(a,b,t)
+        local yawA,yawB=math.atan2(a.X,-a.Z),math.atan2(b.X,-b.Z)
+        local difference=(yawB-yawA+math.pi)%(2*math.pi)-math.pi
+        local pitchA=math.asin(math.clamp(a.Y,-1,1))
+        local pitchB=math.asin(math.clamp(b.Y,-1,1))
+        local yaw=yawA+difference*t
+        local pitch=pitchA+(pitchB-pitchA)*t
+        local c=math.cos(pitch)
+        return Vector3.new(math.sin(yaw)*c,math.sin(pitch),-math.cos(yaw)*c)
+    end
+    function styles.Aim(original)
+        local plan=session
+        if not plan or not plan.Fake or state.FeintCommitted or not state.FeintActive then return nil end
+        local root=context.Root()
+        if not root or not original or not validVector(original.Direction)then return nil end
+        if plan.Teammate and(not plan.Teammate.Root.Parent or not plan.Teammate.Character.Parent)then
+            state.FeintActive=false state.FeintHoldUntil=nil styles.Clear()return nil
+        end
+        if not plan.RealAim then
+            if plan.SolveAttempted then return nil end
+            plan.SolveAttempted=true
+            local final=context.Solve(plan.Target,original)
+            if not final or not validVector(final.Direction)then
+                state.FeintActive=false state.FeintHoldUntil=nil styles.Clear()return nil
+            end
+            plan.RealAim=table.clone(final)
+            plan.Initial=original.Direction.Unit
+            local fakeAim
+            if plan.Mode=="Semi Legit"then fakeAim=context.Solve(plan.Fake,original)end
+            local origin=validVector(original.Origin)and original.Origin or root.Position
+            local delta=plan.Fake-origin
+            plan.FakeDirection=fakeAim and fakeAim.Direction or(delta.Magnitude>.01 and delta.Unit or plan.Initial)
+            if not validVector(plan.FakeDirection)then return nil end
+        end
+        local duration=math.max(.06,state.FeintDuration or .27)
+        local lead=plan.Lead
+        local flickSeconds=math.clamp(.085+lead*.3,.075,.16)
+        local flickShare=math.clamp(flickSeconds/duration,.12,.42)
+        local flickAt=1-flickShare
+        local entryEnd=math.min(flickAt-.05,plan.Mode=="Semi Legit"and .6 or .36)
+        entryEnd=math.max(.15,entryEnd)
+        local progress=math.clamp((os.clock()-(state.FeintStartedAt or 0))/duration,0,1)
+        local direction
+        if progress<entryEnd then direction=blend(plan.Initial,plan.FakeDirection,smooth(progress/entryEnd))
+        elseif progress<flickAt then direction=plan.FakeDirection
+        else direction=blend(plan.FakeDirection,plan.RealAim.Direction,smooth((progress-flickAt)/(1-flickAt)))end
+        local result=table.clone(plan.RealAim)
+        result.Origin=validVector(original.Origin)and original.Origin or result.Origin
+        result.Direction=direction result.TargetPosition=nil result.ClientHit=nil
+        result.CameraCFrame=CFrame.lookAt(result.Origin,result.Origin+direction)
+        return result
+    end
+    function styles.Target()return session and session.Target end
+    return styles
+end
+]==],
+    Latency=[==[
+return function(context)
+    local config,state,modules=context.Config,context.State,context.Modules
+    local timing={}
+    local nextSample=0
+    local average,jitter,frame=0,0,1/60
+    local initialized=false
+    local function number(value)return type(value)=="number"and value==value and value>=0 and value<10 end
+    function timing.Update(dt)
+        if number(dt)then frame=frame*.85+math.clamp(dt,1/240,.15)*.15 end
+        if os.clock()<nextSample then return end
+        nextSample=os.clock()+.5
+        local ok,value=pcall(modules.CommandTime.GetPlayerMeasuredOneWaySeconds,context.Player)
+        if not ok or not number(value)then
+            local measured,ping=pcall(context.Player.GetNetworkPing,context.Player)
+            value=measured and number(ping)and ping*.5 or 0
+        end
+        value=math.clamp(value,0,.5)
+        if not initialized then average=value initialized=true
+        else jitter=jitter*.75+math.abs(value-average)*.25 average=average*.65+value*.35 end
+        state.Latency={OneWay=average,Jitter=jitter,Frame=frame}
+    end
+    function timing.Lead(kind)
+        if not config.PingCompensation then return 0 end
+        local cap=kind=="volley"and .2 or .125
+        return math.clamp(average+math.min(jitter,.04)+math.min(frame*.5,.025),0,cap)
+    end
+    function timing.Display(character)
+        local ok,value=pcall(modules.CharacterMotion.GetDisplayDelaySeconds,character)
+        return ok and number(value)and math.clamp(value,0,.2)or 0
+    end
+    function timing.Window()return math.clamp(.1+timing.Lead()+math.min(frame,.05),.1,.3)end
+    timing.Update(1/60)
+    return timing
+end
+]==],
     Spin=[==[
 return function(context)
     local config,state,modules=context.Config,context.State,context.Modules
@@ -325,13 +520,13 @@ return function(context)
         local record=shots[enemy.UserId]
         if record and record.PassType~="Shot"then return false end
         if record and record.Released then
-            return now-record.Released<=.16 and fullPower(enemy.Character,record.Seconds)
+            return now-record.Released<=math.clamp(.12+(state.DribblePing or 0),.12,.25)and fullPower(enemy.Character,record.Seconds)
         end
         if not charging then charges[enemy.Character]=nil return false end
         local seen=charges[enemy.Character]
         if not seen then seen=now charges[enemy.Character]=seen end
         local elapsed=record and now-record.Start or now-seen
-        return fullPower(enemy.Character,elapsed)
+        return fullPower(enemy.Character,elapsed+math.min(config.PingCompensation and(tonumber(lead)or 0)or 0,.08))
     end
     local function clearKick(cancel)
         local owned=activeKick
@@ -811,7 +1006,7 @@ return function(context)
     slider(shots,"LateCancelMargin","Cancel safety (ms)",10,100,5)
     toggle(shots,"FeintShot","Feint shot")
     slider(shots,"FeintChance","Feint chance (%)",0,100)
-    dropdown(shots,"FeintMode","Feint mode",{"Legit","Blatant"})
+    dropdown(shots,"FeintMode","Feint mode",{"Legit","Blatant","Semi Legit","Wall Flick","Pass Feint"})
     toggle(shots,"FeintDelay","Feint delay")
     slider(shots,"FeintTime","Feint duration",.6,1.6,.05)
     toggle(shots,"ShotPreview","Shot preview","ShotColor")
@@ -831,6 +1026,13 @@ return function(context)
             cancelShot:Set(true)
         end
     end)
+    local feintPool=combat:Section({Name="Feint randomiser",Side=1})
+    toggle(feintPool,"FeintRandomizer","Randomise feint mode")
+    toggle(feintPool,"FeintPoolLegit","Legit")
+    toggle(feintPool,"FeintPoolBlatant","Blatant")
+    toggle(feintPool,"FeintPoolSemiLegit","Semi Legit")
+    toggle(feintPool,"FeintPoolWall","Wall Flick")
+    toggle(feintPool,"FeintPoolPass","Pass Feint")
     local passing=combat:Section({Name="Passing",Side=2})
     toggle(passing,"AutoPass","Auto pass")
     slider(passing,"PassRange","Range",15,160)
@@ -941,6 +1143,8 @@ return function(context)
     toggle(world,"WorldItemESP","World items","ItemColor")
     toggle(world,"ProjectileESP","Projectiles","ProjectileColor")
     local utility=window:Page({Name="Utility",Icon="112148279212860"})
+    local connectionSettings=utility:Section({Name="Connection",Side=2})
+    toggle(connectionSettings,"PingCompensation","Ping compensation")
     local movement=utility:Section({Name="Movement",Side=1})
     toggle(movement,"SpeedBoost","Speed boost")
     slider(movement,"SpeedMultiplier","Multiplier",1,2,.05)
@@ -1319,6 +1523,7 @@ local storage = game:GetService("ReplicatedStorage")
 local player_gui = local_player:WaitForChild("PlayerGui")
 local gui_parent = player_gui
 local library, window
+local feintStyles,timing
 local spinShot
 local flickTech
 local extensions
@@ -1342,6 +1547,8 @@ local state = {
 }
 local config = {
     CustomModel=false,ModelPreset="Baby Sponge",
+    PingCompensation=true,FeintRandomizer=false,FeintPoolLegit=true,FeintPoolBlatant=true,
+    FeintPoolSemiLegit=true,FeintPoolWall=true,FeintPoolPass=true,
     SpinShot=false,SpinShotSpeed=1,SpinShotTurn="360\194\176",
     FlickTech=false,FlickTechShotDelay=150,
     AutoKick=false,AutoKickRange=6,CatchBall=false,CatchBallRange=22,CatchBoostSpeed=42,CatchJumpHeight=14,
@@ -1445,6 +1652,7 @@ local modules = {
     ShotAssist = module("Modules.Actions.ShotAimAssist"),
     CharacterMotion = module("Modules.Characters.CharacterMotion"),
     CharacterControllers = module("Modules.Characters.CharacterControllers"),
+    CommandTime = module("Modules.Gameplay.CommandTime"),
     Clock = module("Client.Player.CharacterMotionSmoothing"),
     Reticle = module("Client.Interface.Reticle"),
     Protocol = module("Modules.Actions.ActionRemoteProtocol"),
@@ -1864,6 +2072,9 @@ end
 
 local function dribble_tap()
     if not owns_ball()or modules.Dodge.IsDribbling()or modules.Controls.IsOnCooldown("Dribble")then return false end
+    local character=local_player.Character
+    local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+    if not humanoid or not modules.CharacterControllers.IsLanded(character,humanoid)then return false end
     local input=modules.Controls.CreateInput("Dribble")
     if not input then return false end
     local ok=pcall(modules.Dodge.HandleInputBegan,input,false)
@@ -1903,7 +2114,8 @@ local function dribble_threat(root,enemy,now)
     local charging=modules.ActionCharge.IsCharging(state.DribbleProbe)==true
     local mark=state.DribbleThreats[character]
     local released=type(mark)=="number" and now<mark
-    if not until_time and not charging and not released then
+    local chargedThreat=extensions and extensions.ChargedKickThreat(enemy,charging,timing and timing.Lead()or 0)
+    if not until_time and not charging and not released and not chargedThreat then
         state.DribbleThreats[character]=nil
         return false
     end
@@ -1912,11 +2124,13 @@ local function dribble_threat(root,enemy,now)
     local distance=horizontal.Magnitude
     if distance>config.DribbleRange or distance<.01 then return false end
     local ping=state.DribblePing or 0
-    local lead=math.clamp(ping+.12,.08,.35)
+    local delivery=timing and timing.Lead()or ping
+    local display=timing and timing.Display(character)or 0
+    local lead=math.clamp(delivery+display+.08,.08,.38)
     if type(until_time)=="number" then
         local constants=slide.Constants
         local elapsed=math.max(0,workspace:GetServerTimeNow()-until_time+constants.TotalMotionSeconds)
-        local shown=math.max(0,elapsed-math.min(ping,.25))
+        local shown=math.max(0,elapsed-math.min(display,.2))
         local starts=math.max(0,constants.HitboxDelaySeconds-elapsed)
         local ends=math.min(lead,constants.HitboxDelaySeconds+constants.HitboxSeconds+(constants.CounterHitGraceSeconds or 0)-elapsed)
         if starts<=ends then
@@ -1925,7 +2139,7 @@ local function dribble_threat(root,enemy,now)
             if forward and ping>0 and dribble_path_hits(root,enemy,forward,elapsed,shown,starts,ends,ping) then return true end
         end
     end
-    if (charging or released)and extensions and extensions.ChargedKickThreat(enemy,charging,lead)then
+    if chargedThreat then
         local velocity=their_root.AssemblyLinearVelocity
         local kicker=their_root.Position+velocity*math.min(ping+.1,.3)
         local facing=Vector3.new(their_root.CFrame.LookVector.X,0,their_root.CFrame.LookVector.Z)
@@ -1946,11 +2160,7 @@ local function dribble_step(root)
     local now=os.clock()
     if state.LateCancelPending then return end
     if now<(state.NextDribbleAt or 0) or modules.Dodge.IsDribbling() then return end
-    if now>=(state.NextDribblePingAt or 0)then
-        state.NextDribblePingAt=now+.5
-        local ok,ping=pcall(local_player.GetNetworkPing,local_player)
-        state.DribblePing=ok and type(ping)=="number"and math.clamp(ping,0,.3)or 0
-    end
+    state.DribblePing=timing and timing.Lead()or 0
     for _,enemy in ipairs(state.Actors)do
         if not enemy.Friendly and enemy.Root.Parent
             and(enemy.Root.Position-root.Position).Magnitude<=config.DribbleRange+3
@@ -1960,7 +2170,7 @@ local function dribble_step(root)
             state.AutomaticDribble=false
             if not ok then state.Errors["auto dribble"]=tostring(started)end
             if ok and started then
-                state.NextDribbleAt=now+modules.DodgeAction.Constants.RepeatDelaySeconds
+                state.NextDribbleAt=now+.08
                 state.ShotInput=nil state.AutoShot=false state.FullChargeAt=nil
                 state.PassInput=nil state.PassTarget=nil state.PassPoint=nil
                 state.FeintActive=false state.FeintCommitted=false
@@ -2183,7 +2393,12 @@ local function begin_shot_feint()
         state.FeintDuration=config.FeintDelay and math.clamp(tonumber(config.FeintTime)or 1,.6,1.6)
             or math.max(.08,(modules.KickCore.Constants.MaximumChargeSeconds-(modules.KickCore.Constants.AimLockSeconds or .1))*.9)
         state.FeintHoldUntil=config.FeintDelay and(state.FeintStartedAt+state.FeintDuration)or nil
-        state.ActiveFeintMode=config.FeintMode
+        local constants=modules.KickPowerups.GetChargeConstants(local_player.Character,modules.KickCore.Constants)
+        if not config.FeintDelay then
+            state.FeintDuration=math.max(.08,constants.MaximumChargeSeconds-(constants.AimLockSeconds or .1)-.025)
+        end
+        if feintStyles then state.ActiveFeintMode=feintStyles.Begin()else state.ActiveFeintMode=config.FeintMode end
+        if not state.ActiveFeintMode then state.FeintActive=false state.FeintHoldUntil=nil end
     else
         state.FeintHoldUntil=nil
     end
@@ -2191,6 +2406,7 @@ local function begin_shot_feint()
 end
 local function shot_target()
     if state.SpinShotTarget then return state.SpinShotTarget end
+    if state.FeintActive and state.FeintStyleTarget then return state.FeintStyleTarget end
     if state.VolleyTarget then return state.VolleyTarget end
     if not within_shoot_range()then return nil end
     if state.FlickVolley and state.FlickShotTarget then return state.FlickShotTarget end
@@ -2795,7 +3011,11 @@ local function feint_aim(original)
     if not config.FeintShot or not state.FeintActive or state.FeintCommitted or not state.FeintPath then return nil end
     local target=state.FeintRealTarget or state.ShotTarget
     if not target then return nil end
-    if(state.ActiveFeintMode or config.FeintMode)=="Blatant"then
+    local style=state.ActiveFeintMode or config.FeintMode
+    if style=="Semi Legit"or style=="Wall Flick"or style=="Pass Feint"then
+        return feintStyles and feintStyles.Aim(original)or nil
+    end
+    if style=="Blatant"then
         local goal=state.TargetGoal or goal_for(false)
         local mouth=goal and get_mouth(goal)
         if not mouth then return nil end
@@ -3078,9 +3298,11 @@ local function install_hooks()
         patch(chargeContext,"StartCharge",function(original)
             return function(allow,maximum,bicycle,finish,input,headbutt,...)
                 state.FeintPrepared=nil state.FeintReleaseInput=nil state.FeintHoldUntil=nil
-                if config.FeintShot and not bicycle and not headbutt and not state.MagnetSteal and not state.FlickVolley
+                if config.FeintShot and not config.SpinShot and not state.FlickTechShot and not state.AutoKickStarting
+                    and not bicycle and not headbutt and not state.MagnetSteal and not state.FlickVolley
                     and not is_goalkeeper()and owns_ball()and within_shoot_range()then
-                    state.FeintPrepared=feint_random:NextNumber()<math.clamp(config.FeintChance,0,100)/100
+                    state.FeintPrepared=not config.SpinShot and feint_random:NextNumber()<math.clamp(config.FeintChance,0,100)/100
+                    if state.FeintPrepared and feintStyles and not feintStyles.Prepare()then state.FeintPrepared=false end
                     if state.FeintPrepared and config.FeintDelay then
                         maximum=math.max(maximum or 0,math.clamp(tonumber(config.FeintTime)or 1,.6,1.6)+
                             (modules.KickCore.Constants.AimLockSeconds or .1)+.08)
@@ -3198,6 +3420,7 @@ local function install_hooks()
     end
     patch(modules.Protocol,"Cancel",function(original)
         return function(command,...)
+            if feintStyles then feintStyles.Clear()end
             if spinShot then spinShot.Clear()end
             state.LockedShotTarget=nil state.LockedShotGoal=nil state.ShotSolution=nil
             state.FeintActive=false state.FeintCommitted=false state.FeintBaseAim=nil
@@ -3239,11 +3462,23 @@ local function install_hooks()
                     state.NativeCurve=nil
                     state.LockedShotTarget=nil state.LockedShotGoal=nil
                     state.FeintReleaseInput=nil state.FeintHoldUntil=nil
+                    if feintStyles then feintStyles.Clear()end
                 end
                 return table.unpack(result,1,result.n)
             end
         end)
     end
+    patch(modules.DodgeAction,"GetDashDirection",function(original)
+        return function(character,...)
+            local direction=original(character,...)
+            if character==local_player.Character and(state.AutomaticDribble or state.LateCancelExecuting)
+                and(typeof(direction)~="Vector3"or direction.Magnitude<.001)then
+                local root=local_root()
+                return root and flat(root.CFrame.LookVector)or direction
+            end
+            return direction
+        end
+    end)
     patch(modules.Dodge,"HandleInputBegan",function(original)
         lateCancel.Bind(original,nil)
         return function(input,processed,...)
@@ -3260,6 +3495,7 @@ local function install_hooks()
     end)
     patch(modules.ClientShoot,"CancelCharge",function(original)
         return function(...)
+            if feintStyles then feintStyles.Clear()end
             if spinShot then spinShot.Clear()end
             lateCancel.Clear(false)
             return original(...)
@@ -4104,7 +4340,7 @@ local function keeper_step()
     local reach=modules.Dive.GetDistance(local_player.Character)
     local contact=modules.Dive.Constants.SaveReachStuds or 2
     local travel=modules.Dive.GetCurveSecondsForTravel(math.clamp(distance-contact,0,reach),reach)
-    local threshold=travel+config.KeeperReaction+.05
+    local threshold=travel+config.KeeperReaction+.05+(timing and math.min(timing.Lead()*.6,.075)or 0)
     if distance>reach+contact then
         state.MoveDirection=flat(delta)
         return true
@@ -4125,7 +4361,7 @@ local function keeper_step()
     distance=horizontal.Magnitude
     remaining=time-now
     travel=modules.Dive.GetCurveSecondsForTravel(math.clamp(distance-contact,0,reach),reach)
-    threshold=travel+config.KeeperReaction+.05
+    threshold=travel+config.KeeperReaction+.05+(timing and math.min(timing.Lead()*.6,.075)or 0)
     if distance>reach+contact or remaining>threshold then
         if distance>2 then state.MoveDirection=flat(delta)end
         return true
@@ -4441,17 +4677,13 @@ local function automation_step()
                 end
             end
         end
-        if config.AutoDribble and not state.FlickPending
-            and state.PossessionSince and os.clock()-state.PossessionSince>.04 then
-            guarded("auto dribble",dribble_step,root)
-        end
         if config.AutoPass and not state.FlickPending and not state.PassInput and not modules.ClientShoot.IsCharging() and not modules.Pass.IsCharging() and not modules.Dodge.IsDribbling() and ready("pass", 1.1) then
             local teammate = best_teammate(true)
             if teammate then
                 state.PassTarget = teammate
                 local ok_target,target=pcall(modules.AssistedPass.GetTargetPosition,teammate.Character)
                 state.PassPoint=(ok_target and typeof(target)=="Vector3"and target or teammate.Root.Position)
-                    +teammate.Root.AssemblyLinearVelocity*.15
+                    +teammate.Root.AssemblyLinearVelocity*(.15+(timing and timing.Lead()or 0))
                 state.PassInput = modules.Controls.CreateInput("Pass")
                 state.PassReleaseAt = os.clock() + 0.3
                 modules.Pass.HandleInputBegan(state.PassInput, false)
@@ -4535,6 +4767,7 @@ local function automation_step()
 end
 
 local function unload()
+    if feintStyles then feintStyles.Clear()end
     if not state.Alive then return end
     lateCancel.Clear(true)
     run_service:UnbindFromRenderStep("AxisIllegalSpinShot")
@@ -4630,7 +4863,11 @@ local function set_config(key,value)
     end
     if key=="CurveShot"or key=="CurveSide"or key=="FeintShot"or key=="ShotRandomizer"or key=="ShotPlacement"
         or key=="ShotBoost"or key=="ShotBoostMultiplier"then state.ShotSolution=nil state.ShotSearchAt=nil state.AdaptiveCurve=nil end
-    if key=="FeintShot" and not value then state.FeintActive, state.FeintSide = false, nil end
+    if key=="FeintShot" and not value then
+        state.FeintActive, state.FeintSide = false, nil
+        state.FeintHoldUntil=nil state.FeintPrepared=nil
+        if feintStyles then feintStyles.Clear()end
+    end
     if key=="InfiniteStamina"then modules.Sprint.SetUnlimitedStamina("AxisSoccer",value)end
     if key=="IgnoreCorrections"then set_correction_block(value)end
     if key=="AntiRagdoll"and not value then modules.Movement.ClearServerRagdollSuppression("AxisSoccer")end
@@ -4671,6 +4908,60 @@ local ok, err = xpcall(function()
     config.CustomModel=false
     if ui_controls.CustomModel then ui_controls.CustomModel:Set(false)end
     appearance=assert(loadstring(Sources.Appearance))()({Config=config,State=state,Connect=connect})
+    timing=assert(loadstring(Sources.Latency))()({Config=config,State=state,Modules=modules,Player=local_player})
+    feintStyles=assert(loadstring(Sources.FeintStyles))()({Config=config,State=state,Random=feint_random,Player=local_player,
+        Root=local_root,Goal=function()return goal_for(false)end,Mouth=get_mouth,SafeTarget=safe_shot_target,
+        Clearance=shot_clearance,Lead=function()return timing.Lead()end,
+        Solve=function(target,original)
+            local solution,crossing,prediction=state.ShotSolution,state.ShotCrossing,state.ShotPredictionAt
+            local ok,aim=pcall(solve_shot,target,nil,false,original)
+            state.ShotSolution,state.ShotCrossing,state.ShotPredictionAt=solution,crossing,prediction
+            if ok then return aim end
+            state.Errors["feint solve"]=tostring(aim)
+        end,
+        WallTarget=function(root,position)
+            local geometry={}
+            local map=workspace:FindFirstChild("Map")
+            local lobby=workspace:FindFirstChild("Lobby")
+            local practice=modules.Practice.IsActive()or modules.Practice.IsInWing()
+            if map and not practice then
+                local data=map:FindFirstChild("Data")
+                local walls=data and data:FindFirstChild("Walls")
+                local goal=goal_for(false)
+                local mouth=goal and get_mouth(goal)
+                if walls and mouth then
+                    local side=(position-mouth.PlanePosition):Dot(mouth.Lateral)>=0 and 1 or -1
+                    local best,bestDistance
+                    for _,wall in ipairs(walls:GetChildren())do
+                        if wall:IsA("BasePart")and(wall.Position-mouth.PlanePosition):Dot(mouth.Lateral)*side>mouth.HalfWidth then
+                            local point=wall.CFrame:PointToObjectSpace(position)
+                            local size=wall.Size*.5
+                            local candidate=wall.CFrame:PointToWorldSpace(Vector3.new(
+                                math.clamp(point.X,-size.X,size.X),math.clamp(point.Y,-size.Y,size.Y),math.clamp(point.Z,-size.Z,size.Z)))
+                            local distance=(candidate-position).Magnitude
+                            if not bestDistance or distance<bestDistance then best,bestDistance=candidate,distance end
+                        end
+                    end
+                    if best then return best end
+                end
+                local boundaries=map:FindFirstChild("Boundaries")
+                geometry[#geometry+1]=boundaries or map
+            end
+            if lobby and practice then
+                local wing=lobby:FindFirstChild("Practice")
+                geometry[#geometry+1]=wing and wing:FindFirstChild("Boundaries")or lobby
+            end
+            if #geometry==0 then return position end
+            local origin=root.Position+Vector3.new(0,1,0)
+            local delta=position-origin
+            if delta.Magnitude<1 then return position end
+            local params=RaycastParams.new()
+            params.FilterType=Enum.RaycastFilterType.Include params.FilterDescendantsInstances=geometry
+            local hit=workspace:Raycast(origin,delta.Unit*math.min(delta.Magnitude+35,180),params)
+            return hit and math.abs(hit.Normal.Y)<.5 and hit.Position or position
+        end})
+    env.AxisIllegalSoccer.FeintStyles=feintStyles
+    env.AxisIllegalSoccer.Timing=timing
     set_config("InfiniteStamina",config.InfiniteStamina)
     env.AxisIllegalSoccer.Appearance=appearance
     extensions=assert(loadstring(Sources.Extensions))()({Config=config,State=state,Modules=modules,Player=local_player,
@@ -4714,11 +5005,23 @@ local ok, err = xpcall(function()
             if not state.FlickTechActive then guarded("late shot cancel",lateCancel.Step,dt)end
         end
     end)
+    local dribbleAccumulator=0
+    connect(run_service.Heartbeat,function(dt)
+        if not state.Alive then return end
+        if timing then timing.Update(dt)end
+        dribbleAccumulator+=dt
+        if dribbleAccumulator<(mobile_device and 1/30 or 1/60)then return end
+        dribbleAccumulator=0
+        if config.AutoDribble and owns_ball()and can_act()and not state.FlickPending and not state.FlickTechActive then
+            local root=local_root()
+            if root then guarded("auto dribble",dribble_step,root)end
+        end
+    end)
     local accumulator = 0
     local function mark_dribble(model,active)
         if not config.AutoDribble or not owns_ball() or typeof(model)~="Instance" or not model:IsA("Model") or model==local_player.Character then return end
         if active==false then
-            state.DribbleThreats[model]=os.clock()+.15
+            state.DribbleThreats[model]=os.clock()+(timing and timing.Window()or .15)
         else
             state.DribbleThreats[model]=true
         end
@@ -4733,7 +5036,7 @@ local ok, err = xpcall(function()
         accumulator += dt
         if accumulator < 0.04 then return end
         accumulator = 0
-        if ready("actors",config.AutoGoalkeeper and config.KeeperAntiRedirect and .1 or .35) then guarded("actors", refresh_actors) end
+        if ready("actors",(config.AutoDribble or(config.AutoGoalkeeper and config.KeeperAntiRedirect))and .1 or .35) then guarded("actors", refresh_actors) end
         if ready("world", 0.5) then guarded("world", refresh_items) end
         if ready("hazards", 0.3) then guarded("hazards", update_hazards) end
         if ready("target", 0.08) then
@@ -4768,6 +5071,7 @@ local ok, err = xpcall(function()
         guarded("visuals", render_esp)
     end)
     connect(local_player.CharacterRemoving, function()
+        if feintStyles then feintStyles.Clear()end
         if spinShot then spinShot.Clear()end
         if flickTech then flickTech.Cleanup()end
         if extensions then extensions.Reset()end
