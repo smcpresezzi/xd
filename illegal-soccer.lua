@@ -83,6 +83,9 @@ return function(context)
                 +mouth.Forward*math.clamp(depth*.15,5,20)
             fake=Vector3.new(fake.X,math.clamp(root.Position.Y+1,mouth.BottomY+1,mouth.TopY),fake.Z)
             if context.WallTarget then fake=context.WallTarget(root,fake)or fake end
+            local wallSide=(fake-mouth.PlanePosition):Dot(mouth.Lateral)
+            if math.abs(wallSide)>.1 then side=wallSide>=0 and 1 or -1 end
+            target=context.SafeTarget(Vector3.new(mouth.PlanePosition.X,target.Y,mouth.PlanePosition.Z)+mouth.Lateral*side*width*.85,mouth)
             plan.Side=side
         elseif plan.Mode=="Pass Feint"then
             local actor=plan.Teammate
@@ -501,7 +504,7 @@ return function(context)
         if kind=="KickChargeStarted"or kind=="KickChargeUpdated"then
             if passType~="Shot"then shots[userId]={PassType=passType,At=workspace:GetServerTimeNow()}return end
             local time=workspace:GetServerTimeNow()
-            shots[userId]={Start=time-math.max(0,type(seconds)=="number"and seconds or 0),At=time,PassType=passType}
+            shots[userId]={Start=type(velocity)=="number"and math.min(time,velocity)or time-math.max(0,type(seconds)=="number"and seconds or 0),At=time,PassType=passType}
         elseif kind=="KickReleased"then
             shots[userId]={Seconds=type(seconds)=="number"and seconds or 0,Released=workspace:GetServerTimeNow(),PassType=passType}
         elseif kind=="KickChargeCanceled"then shots[userId]=nil end
@@ -522,6 +525,7 @@ return function(context)
         if record and record.Released then
             return now-record.Released<=math.clamp(.12+(state.DribblePing or 0),.12,.25)and fullPower(enemy.Character,record.Seconds)
         end
+        if record and record.Start and now-record.At<1 then charging=true end
         if not charging then charges[enemy.Character]=nil return false end
         local seen=charges[enemy.Character]
         if not seen then seen=now charges[enemy.Character]=seen end
@@ -530,7 +534,7 @@ return function(context)
     end
     local function clearKick(cancel)
         local owned=activeKick
-        if owned and cancel then pcall(modules.ClientShoot.CancelCharge)end
+        if cancel and(owned or state.AutoKickInput)then pcall(modules.ClientShoot.CancelCharge)end
         activeKick=nil
         state.AutoKickTarget=nil state.AutoKickStarting=nil state.AutoKickInput=nil
         pcall(modules.TurnControl.ReleaseAutoRotate,"AxisAutoKick")
@@ -586,16 +590,22 @@ return function(context)
             state.AutoKickTarget=enemy.Root.Position+enemy.Root.AssemblyLinearVelocity*.05
             local direction=flat(state.AutoKickTarget-root.Position)
             if direction then modules.TurnControl.LockAutoRotate("AxisAutoKick",direction)end
+            if activeKick.ReleasedAt then
+                if now-activeKick.ReleasedAt>.6 then clearKick(true)nextKick=now+.8 end
+                return true
+            end
             if now>=activeKick.ReleaseAt then
                 local input=activeKick.Input
                 local ok,err=pcall(modules.ClientShoot.HandleInputEnded,input)
                 if not ok then state.Errors["auto kick release"]=tostring(err)end
-                if modules.ClientShoot.IsCharging()then clearKick(true)else clearKick(false)end
+                if not ok then clearKick(true)
+                elseif modules.ClientShoot.IsCharging()then activeKick.ReleasedAt=now
+                else clearKick(false)end
                 nextKick=now+.8
             end
             return true
         end
-        if not config.AutoKick or hasBall or now<nextKick or modules.ClientShoot.IsCharging()
+        if not config.AutoKick or hasBall or now<nextKick or state.LateCancelPending or modules.Controls.IsOnCooldown("Kick")or modules.ClientShoot.IsCharging()
             or modules.Pass.IsCharging()or modules.Controls.IsOnCooldown("Kick")or state.MagnetStealInput
             or modules.Tackle.IsSlideTackling()or modules.Dive.IsDiveConstraintActive(root)
             or modules.Volley.IsAvailable(player.Character)then return false end
@@ -617,10 +627,15 @@ return function(context)
             return true
         end
         if not ok then state.Errors["auto kick start"]=tostring(err)end
-        clearKick(false)nextKick=now+.2
+        clearKick(true)nextKick=now+.4
         return false
     end
     local function catchStep(root,now)
+        local winding=modules.RainbowFlick.GetWindingUpUntil(player)
+        if winding then state.CatchFlickPauseUntil=now+1.5 end
+        if state.FlickTechActive or state.FlickPending or now<(state.CatchFlickPauseUntil or 0)then
+            clearCatch()return
+        end
         if not config.CatchBall or(context.IsGoalkeeper()and config.AutoGoalkeeper)or context.OwnsBall()or modules.Renderer.GetOwnedUserId()
             or modules.ClientShoot.IsCharging()or modules.Pass.IsCharging()
             or modules.Tackle.IsSlideTackling()or modules.Dive.IsDiveConstraintActive(root)then
@@ -1889,9 +1904,9 @@ end
 local function safe_shot_target(target, mouth)
     if not mouth then return target end
     local clearance = math.min(shot_clearance(),math.max(0,mouth.HalfWidth-.25),math.max(0,(mouth.TopY-mouth.BottomY)*.5-.25))
-    local width = math.max(0, mouth.HalfWidth - clearance)
+    local width = math.max(0, mouth.HalfWidth - clearance - .5)
     local low = mouth.BottomY + clearance
-    local high = math.max(low, mouth.TopY - clearance)
+    local high = math.max(low, mouth.TopY - clearance - math.min(1.5,(mouth.TopY-mouth.BottomY)*.15))
     local lateral = math.clamp((target - mouth.PlanePosition):Dot(mouth.Lateral), -width, width)
     local point = mouth.PlanePosition + mouth.Lateral * lateral
     return Vector3.new(point.X, math.clamp(target.Y, low, high), point.Z)
@@ -2259,6 +2274,7 @@ local function item_target()
 end
 
 local function shot_curve(target,charge)
+    if state.SafeCurveOverride~=nil then return state.SafeCurveOverride end
     if state.MagnetSteal or not config.CurveShot or not within_shoot_range()
         or(state.FeintActive and not state.FeintCommitted)then return nil end
     if config.CurveSide=="Mine"then return state.NativeCurve end
@@ -2644,13 +2660,13 @@ end
 
 local function pivot_solve(target,charge,initial_aim,goal,mouth)
     local requested=shot_curve(target,charge) or 0
-    local signs=requested~=0 and config.CurveSide=="Auto" and {requested,-requested} or {requested}
+    local signs=requested~=0 and {requested,requested*.65,requested*.3,0}or {0}
     for _,curve in ipairs(signs)do
         local ok,aim,velocity,origin,direction,applied=pcall(pivot_solve_once,target,charge,initial_aim,goal,mouth,curve)
         if ok and aim then return aim,velocity,origin,direction,applied end
         if not ok then state.Errors["pivot shot"]=tostring(aim) end
     end
-    if config.CurveSide=="Auto"then
+    if true then
         local center=mouth.PlanePosition
         local fallback=Vector3.new(center.X,math.clamp(target.Y,mouth.BottomY+shot_clearance(),
             mouth.BottomY+(mouth.TopY-mouth.BottomY)*.45),center.Z)
@@ -2660,7 +2676,7 @@ local function pivot_solve(target,charge,initial_aim,goal,mouth)
     return nil
 end
 
-local function predict_shot_crossing(origin,velocity,charge,goal,applied_curve)
+local function predict_shot_crossing(origin,velocity,charge,goal,applied_curve,reported)
     local _,boundary=modules.Renderer.GetAuthoritativeMovementState()
     local lobby=workspace:FindFirstChild("Lobby")
     if goal and lobby and goal:IsDescendantOf(lobby)then
@@ -2668,7 +2684,7 @@ local function predict_shot_crossing(origin,velocity,charge,goal,applied_curve)
     end
     if not boundary or not goal then return nil end
     local now=modules.Clock.GetSmoothedServerTime()
-    local spin=raw_spin(local_player.Character,velocity,nil,applied_curve==nil and shot_curve(nil,charge)or applied_curve,charge)
+    local spin=raw_spin(local_player.Character,velocity,reported or modules.CharacterMotion.GetVelocity(local_player.Character),applied_curve==nil and shot_curve(nil,charge)or applied_curve,charge)
     local ball=modules.Physics.NewState(origin,velocity,modules.Physics.BallRadius,now,spin)
     ball.LastKickerUserId=local_player.UserId
     return modules.Physics.GetFirstBoxEntry(ball,boundary,goal,now,6,false)
@@ -3359,6 +3375,41 @@ local function install_hooks()
     end)
     local function remember_curve(character,args,velocity)
         if character~=local_player.Character or typeof(velocity)~="Vector3"then return velocity end
+        local assisted=shot_redirect_enabled()or config.CurveShot or config.FeintShot or config.SpinShot
+            or state.FlickVolley or state.VolleyTarget or(state.PrivateEditor and state.PrivateEditor.Enabled)
+        local preview=state.SpinPreviewComputing or(config.FeintShot and state.FeintActive and not state.FeintCommitted)
+        if assisted and not preview and not state.MagnetSteal and not state.AutoKickTarget and not is_goalkeeper()and args[7]==nil then
+            local goal=state.LockedShotGoal or state.VolleyGoal or state.TargetGoal or goal_for(false)
+            local mouth=goal and get_mouth(goal)
+            local origin=launch_position("Shot",args[2],args[1])
+            local function safe(candidate,curve,from)
+                if not mouth or not from then return false end
+                local ok,crossing=pcall(predict_shot_crossing,from,candidate,args[1],goal,curve or 0,args[6])
+                if not ok or typeof(crossing)~="Vector3"then return false end
+                local margin=shot_clearance()+.3
+                return math.abs((crossing-mouth.PlanePosition):Dot(mouth.Lateral))<=math.max(0,mouth.HalfWidth-margin)
+                    and crossing.Y>=mouth.BottomY+margin and crossing.Y<=mouth.TopY-margin-1
+            end
+            if mouth and not safe(velocity,args[12],origin)then
+                local target=state.PrivateEditor and state.PrivateEditor.Enabled and state.PrivateEditor.FinalTarget()
+                    or shot_target()or mouth.PlanePosition
+                local previous=state.SafeCurveOverride
+                local recovered=false
+                for attempt,curve in ipairs({(args[12]or 0)*.5,0,0})do
+                    state.SafeCurveOverride=curve state.ShotSolution=nil
+                    if attempt==3 then
+                        target=Vector3.new(mouth.PlanePosition.X,mouth.BottomY+(mouth.TopY-mouth.BottomY)*.35,mouth.PlanePosition.Z)
+                    end
+                    local ok,aim,candidate,from,direction,applied=pcall(solve_shot,safe_shot_target(target,mouth),args[1],false,args[2])
+                    if ok and aim and candidate and safe(candidate,applied,from)then
+                        args[2]=aim args[8]=direction args[9]=nil args[12]=applied args.n=math.max(args.n,12)
+                        velocity=candidate recovered=true break
+                    end
+                end
+                state.SafeCurveOverride=previous
+                if not recovered then state.Errors["shot validation"]="No goal-bound solution for current shot"end
+            end
+        end
         local launches=state.LaunchCurves or {}
         state.LaunchCurves=launches
         launches[#launches+1]={Velocity=velocity,Charge=args[1],Curve=args[12],At=os.clock()}
@@ -4930,16 +4981,18 @@ local ok, err = xpcall(function()
                 local goal=goal_for(false)
                 local mouth=goal and get_mouth(goal)
                 if walls and mouth then
-                    local side=(position-mouth.PlanePosition):Dot(mouth.Lateral)>=0 and 1 or -1
                     local best,bestDistance
+                    local facing=workspace.CurrentCamera.CFrame.LookVector
+                    local origin=root.Position+Vector3.new(0,1,0)
                     for _,wall in ipairs(walls:GetChildren())do
-                        if wall:IsA("BasePart")and(wall.Position-mouth.PlanePosition):Dot(mouth.Lateral)*side>mouth.HalfWidth then
-                            local point=wall.CFrame:PointToObjectSpace(position)
+                        if wall:IsA("BasePart")then
+                            local point=wall.CFrame:PointToObjectSpace(origin)
                             local size=wall.Size*.5
                             local candidate=wall.CFrame:PointToWorldSpace(Vector3.new(
                                 math.clamp(point.X,-size.X,size.X),math.clamp(point.Y,-size.Y,size.Y),math.clamp(point.Z,-size.Z,size.Z)))
-                            local distance=(candidate-position).Magnitude
-                            if not bestDistance or distance<bestDistance then best,bestDistance=candidate,distance end
+                            local offset=candidate-origin
+                            local distance=offset.Magnitude
+                            if distance>.01 and offset.Unit:Dot(facing)>.05 and(not bestDistance or distance<bestDistance)then best,bestDistance=candidate,distance end
                         end
                     end
                     if best then return best end
@@ -4953,7 +5006,7 @@ local ok, err = xpcall(function()
             end
             if #geometry==0 then return position end
             local origin=root.Position+Vector3.new(0,1,0)
-            local delta=position-origin
+            local delta=workspace.CurrentCamera.CFrame.LookVector*180
             if delta.Magnitude<1 then return position end
             local params=RaycastParams.new()
             params.FilterType=Enum.RaycastFilterType.Include params.FilterDescendantsInstances=geometry
