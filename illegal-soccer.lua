@@ -3746,6 +3746,14 @@ local function install_hooks()
     end)
     patch(modules.Dive, "GetDirectionChoice", function(original)
         return function(direction, camera, fallback)
+            if config.AutoGoalkeeper and config.KeeperMode=="Silent"and is_goalkeeper()
+                and not state.AutomaticDiveThread and silent_keeper_dive then
+                local assisted=silent_keeper_dive(function()return state.DiveDirection end)
+                if typeof(assisted)=="Vector3"then
+                    state.DiveDirection=assisted state.AutomaticDiveThread=coroutine.running()
+                    state.SilentDiveThread=coroutine.running()
+                end
+            end
             if state.DiveDirection and state.AutomaticDiveThread==coroutine.running() then
                 local choice = original(state.DiveDirection, camera, fallback)
                 state.DiveChoice = choice
@@ -3767,6 +3775,12 @@ local function install_hooks()
                 local right = Vector3.new(-direction.Z, 0, direction.X)
                 local forward = (direction * choice.Forward - right * choice.Right).Unit
                 get_camera = function() return CFrame.lookAt(root.Position, root.Position + forward) end
+            end
+            if state.SilentDiveThread==coroutine.running()then
+                local result=table.pack(pcall(original,root,humanoid,choice,get_camera,options))
+                state.SilentDiveThread=nil state.AutomaticDiveThread=nil state.DiveDirection=nil state.DiveChoice=nil
+                if not result[1]then error(result[2],0)end
+                return table.unpack(result,2,result.n)
             end
             return original(root, humanoid, choice, get_camera, options)
         end
