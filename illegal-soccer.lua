@@ -1078,6 +1078,8 @@ return function(context)
     local keeper=combat:Section({Name="Goalkeeper",Side=2})
     toggle(keeper,"AutoGoalkeeper","Enabled")
     dropdown(keeper,"KeeperMode","Mode",{"Automatic","Silent"})
+    toggle(keeper,"SilentDiveBoost","Silent dive boost")
+    slider(keeper,"SilentDiveBoostMultiplier","Boost strength",1,2,.05)
     toggle(keeper,"KeeperAntiRedirect","Anti redirect")
     toggle(keeper,"KeeperAutoPosition","Auto position")
     slider(keeper,"KeeperArcDepth","Position depth",2,10,.5)
@@ -1585,7 +1587,7 @@ local config = {
     AutoVolley = false, AutoVolleyRange = 80, TackleAimbot = false, AutoTackle = false,
     AutoBicycle = false, BicycleRange = 80, AutoFlick = false, AutoFlickRange = 10,
     TackleClosest = false, TackleMode = "Legit", TackleSpeed = false, TackleSpeedMultiplier = 1.5,
-    AutoDribble = false, AutoGoalkeeper = false, KeeperMode="Automatic", KeeperClearAimbot = false,
+    AutoDribble = false, AutoGoalkeeper = false, KeeperMode="Automatic", SilentDiveBoost=false, SilentDiveBoostMultiplier=1.2, KeeperClearAimbot = false,
     AutoCallForPass = false, AutoSprint = false, InfiniteStamina = false,
     NoBallSlowdown = false, FullSpeedCharge = false, BallMagnet = false,
     AutoPlay = false, IgnoreCorrections = false, HazardShield = false, HazardMode = "Walk Over",
@@ -3303,6 +3305,7 @@ end)()
 
 local silent_keeper_dive
 local likely_redirect_receiver
+local keeper_charge_crossing
 local function install_hooks()
     patch(modules.Keeper,"Dive",function(original)
         return function(...)
@@ -3777,6 +3780,17 @@ local function install_hooks()
                 get_camera = function() return CFrame.lookAt(root.Position, root.Position + forward) end
             end
             if state.SilentDiveThread==coroutine.running()then
+                options=type(options)=="table"and table.clone(options)or {}
+                options.Assist=type(options.Assist)=="table"and table.clone(options.Assist)or {}
+                options.Assist.YawRadians=0
+                options.OnCurveUpdated=nil
+                if config.SilentDiveBoost then
+                    local boost=math.clamp(tonumber(config.SilentDiveBoostMultiplier)or 1.2,1,2)
+                    local base=modules.Dive.GetDistance(root.Parent)
+                    local extra=options.Assist.ExtraDistance or 0
+                    options.Assist.ExtraDistance=(base+extra)*boost-base
+                    options.Assist.TravelScale=(options.Assist.TravelScale or 1)*math.sqrt(boost)
+                end
                 local result=table.pack(pcall(original,root,humanoid,choice,get_camera,options))
                 state.SilentDiveThread=nil state.AutomaticDiveThread=nil state.DiveDirection=nil state.DiveChoice=nil
                 if not result[1]then error(result[2],0)end
@@ -4140,14 +4154,26 @@ silent_keeper_dive=function(original,...)
     update_prediction()
     local crossing=state.Crossing
     local now=modules.Clock.GetSmoothedServerTime()
-    if not crossing or crossing.Time<=now or crossing.Time-now>2.5 or modules.Renderer.GetOwnedUserId()then return original(...)end
-    local ball,boundary=modules.Renderer.GetAuthoritativeMovementState()
+    local carrier=modules.Renderer.GetOwnedUserId()
     local goal=goal_for(true)
+    if carrier then
+        local position=goal and keeper_charge_crossing(goal,carrier)
+        if position then crossing={Position=position,Time=now+.3}end
+    end
+    if not crossing or crossing.Time<=now or crossing.Time-now>2.5 then return original(...)end
+    local ball,boundary=modules.Renderer.GetAuthoritativeMovementState()
     local current=ball and boundary and modules.Physics.GetStateAtTime(ball,now,boundary)
-    if not current or not goal then return original(...)end
-    local receiver=likely_redirect_receiver(current,boundary,crossing,now,goal)
+    if not goal or(not current and not carrier)then return original(...)end
+    local receiver=not carrier and likely_redirect_receiver(current,boundary,crossing,now,goal)
     if receiver then return original(...)end
-    local direction=flat(crossing.Position-root.Position)
+    local mouth=get_mouth(goal)
+    if not mouth then return original(...)end
+    local outward=flat(mouth.Forward)
+    if not outward then return original(...)end
+    local offset=crossing.Position-root.Position
+    local retreat=offset:Dot(outward)
+    if retreat<0 then offset=offset-outward*retreat end
+    local direction=flat(offset)or outward
     if not direction then return original(...)end
     local priorDirection,priorThread=state.DiveDirection,state.AutomaticDiveThread
     state.DiveDirection=direction state.AutomaticDiveThread=coroutine.running()
@@ -4169,7 +4195,7 @@ local function attempt_keeper_dive(direction)
     return accepted==true
 end
 
-local function keeper_charge_crossing(goal,carrier)
+keeper_charge_crossing=function(goal,carrier)
     if not carrier or type(debug.getupvalues)~="function"then return nil end
     if not state.KeeperChargeSessions then
         local ok,values=pcall(debug.getupvalues,modules.TackleEffects.UpdateChargePaths)
