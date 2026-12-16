@@ -1077,6 +1077,7 @@ return function(context)
     slider(defense,"DribbleRange","Dribble range",5,25)
     local keeper=combat:Section({Name="Goalkeeper",Side=2})
     toggle(keeper,"AutoGoalkeeper","Enabled")
+    dropdown(keeper,"KeeperMode","Mode",{"Automatic","Silent"})
     toggle(keeper,"KeeperAntiRedirect","Anti redirect")
     toggle(keeper,"KeeperAutoPosition","Auto position")
     slider(keeper,"KeeperArcDepth","Position depth",2,10,.5)
@@ -1584,7 +1585,7 @@ local config = {
     AutoVolley = false, AutoVolleyRange = 80, TackleAimbot = false, AutoTackle = false,
     AutoBicycle = false, BicycleRange = 80, AutoFlick = false, AutoFlickRange = 10,
     TackleClosest = false, TackleMode = "Legit", TackleSpeed = false, TackleSpeedMultiplier = 1.5,
-    AutoDribble = false, AutoGoalkeeper = false, KeeperClearAimbot = false,
+    AutoDribble = false, AutoGoalkeeper = false, KeeperMode="Automatic", KeeperClearAimbot = false,
     AutoCallForPass = false, AutoSprint = false, InfiniteStamina = false,
     NoBallSlowdown = false, FullSpeedCharge = false, BallMagnet = false,
     AutoPlay = false, IgnoreCorrections = false, HazardShield = false, HazardMode = "Walk Over",
@@ -2086,7 +2087,7 @@ local function enemy_near(position, distance)
 end
 
 local function dribble_tap()
-    if not owns_ball()or modules.Dodge.IsDribbling()or modules.Controls.IsOnCooldown("Dribble")then return false end
+    if is_goalkeeper()or not owns_ball()or modules.Dodge.IsDribbling()or modules.Controls.IsOnCooldown("Dribble")then return false end
     local character=local_player.Character
     local humanoid=character and character:FindFirstChildOfClass("Humanoid")
     if not humanoid or not modules.CharacterControllers.IsLanded(character,humanoid)then return false end
@@ -2172,6 +2173,7 @@ local function dribble_threat(root,enemy,now)
 end
 
 local function dribble_step(root)
+    if is_goalkeeper()then return end
     local now=os.clock()
     if state.LateCancelPending then return end
     if now<(state.NextDribbleAt or 0) or modules.Dodge.IsDribbling() then return end
@@ -3299,7 +3301,27 @@ local lateCancel=(function()
 end)()
 
 
+local silent_keeper_dive
+local likely_redirect_receiver
 local function install_hooks()
+    patch(modules.Keeper,"Dive",function(original)
+        return function(...)
+            if config.AutoGoalkeeper and config.KeeperMode=="Silent"and silent_keeper_dive then
+                return silent_keeper_dive(original,...)
+            end
+            return original(...)
+        end
+    end)
+    patch(modules.ClientShoot,"HandleInputEnded",function(original)
+        return function(...)
+            local previous=state.ShotReleaseThread
+            state.ShotReleaseThread=coroutine.running()
+            local results=table.pack(pcall(original,...))
+            state.ShotReleaseThread=previous
+            if not results[1]then error(results[2],0)end
+            return table.unpack(results,2,results.n)
+        end
+    end)
     if spinShot then spinShot.AttachPreview(patch)end
     local chargeContext
     if debug.getupvalues then
@@ -3378,7 +3400,7 @@ local function install_hooks()
         local assisted=shot_redirect_enabled()or config.CurveShot or config.FeintShot or config.SpinShot
             or state.FlickVolley or state.VolleyTarget or(state.PrivateEditor and state.PrivateEditor.Enabled)
         local preview=state.SpinPreviewComputing or(config.FeintShot and state.FeintActive and not state.FeintCommitted)
-        if assisted and not preview and not state.MagnetSteal and not state.AutoKickTarget and not is_goalkeeper()and args[7]==nil then
+        if assisted and state.ShotReleaseThread==coroutine.running()and not preview and not state.MagnetSteal and not state.AutoKickTarget and not is_goalkeeper()and args[7]==nil then
             local goal=state.LockedShotGoal or state.VolleyGoal or state.TargetGoal or goal_for(false)
             local mouth=goal and get_mouth(goal)
             local origin=launch_position("Shot",args[2],args[1])
@@ -4097,6 +4119,30 @@ local function update_prediction()
     end
 end
 
+silent_keeper_dive=function(original,...)
+    if not is_goalkeeper()or owns_ball()or not can_act()then return original(...)end
+    local root=local_root()
+    if not root or modules.Dive.IsDiveConstraintActive(root)or modules.Tackle.IsSlideTackling()then return original(...)end
+    update_prediction()
+    local crossing=state.Crossing
+    local now=modules.Clock.GetSmoothedServerTime()
+    if not crossing or crossing.Time<=now or crossing.Time-now>2.5 or modules.Renderer.GetOwnedUserId()then return original(...)end
+    local ball,boundary=modules.Renderer.GetAuthoritativeMovementState()
+    local goal=goal_for(true)
+    local current=ball and boundary and modules.Physics.GetStateAtTime(ball,now,boundary)
+    if not current or not goal then return original(...)end
+    local receiver=likely_redirect_receiver(current,boundary,crossing,now,goal)
+    if receiver then return original(...)end
+    local direction=flat(crossing.Position-root.Position)
+    if not direction then return original(...)end
+    local priorDirection,priorThread=state.DiveDirection,state.AutomaticDiveThread
+    state.DiveDirection=direction state.AutomaticDiveThread=coroutine.running()
+    local result=table.pack(pcall(original,...))
+    state.DiveDirection=priorDirection state.AutomaticDiveThread=priorThread state.DiveChoice=nil
+    if not result[1]then error(result[2],0)end
+    return table.unpack(result,2,result.n)
+end
+
 local function attempt_keeper_dive(direction)
     if not direction or os.clock()<(state.KeeperNextDiveAt or 0)then return false end
     state.DiveDirection=direction
@@ -4226,7 +4272,7 @@ local function keeper_position_step(root,goal,mouth,carrier)
     return true
 end
 
-local function likely_redirect_receiver(current,boundary,crossing,now,defendedGoal)
+likely_redirect_receiver=function(current,boundary,crossing,now,defendedGoal)
     if not config.KeeperAntiRedirect then return nil end
     local kicker=current.LastKickerUserId or state.LastBallCarrier
     local cached=state.RedirectPrediction
@@ -4299,6 +4345,7 @@ local function likely_redirect_receiver(current,boundary,crossing,now,defendedGo
 end
 
 local function keeper_step()
+    if config.KeeperMode=="Silent"then return false end
     if not config.AutoGoalkeeper or not is_goalkeeper()or owns_ball()then return false end
     if modules.ClientShoot.IsCharging()or modules.Pass.IsCharging()or modules.Keeper.IsForcedClearActive()then return false end
     local crossing=state.Crossing
@@ -5059,20 +5106,27 @@ local ok, err = xpcall(function()
         end
     end)
     local dribbleAccumulator=0
+    local dribbleHadBall=false
     connect(run_service.Heartbeat,function(dt)
         if not state.Alive then return end
         if timing then timing.Update(dt)end
+        local dribbleOwns=owns_ball()or modules.Renderer.GetOwnedUserId()==local_player.UserId
+        if config.AutoDribble and not is_goalkeeper()and dribbleOwns and not dribbleHadBall then
+            guarded("possession actors",refresh_actors)
+            state.NextDribbleAt=nil dribbleAccumulator=1
+        end
+        dribbleHadBall=dribbleOwns
         dribbleAccumulator+=dt
         if dribbleAccumulator<(mobile_device and 1/30 or 1/60)then return end
         dribbleAccumulator=0
-        if config.AutoDribble and owns_ball()and can_act()and not state.FlickPending and not state.FlickTechActive then
+        if config.AutoDribble and not is_goalkeeper()and owns_ball()and can_act()and not state.FlickPending and not state.FlickTechActive then
             local root=local_root()
             if root then guarded("auto dribble",dribble_step,root)end
         end
     end)
     local accumulator = 0
     local function mark_dribble(model,active)
-        if not config.AutoDribble or not owns_ball() or typeof(model)~="Instance" or not model:IsA("Model") or model==local_player.Character then return end
+        if not config.AutoDribble or is_goalkeeper()or typeof(model)~="Instance" or not model:IsA("Model") or model==local_player.Character then return end
         if active==false then
             state.DribbleThreats[model]=os.clock()+(timing and timing.Window()or .15)
         else
@@ -5092,9 +5146,10 @@ local ok, err = xpcall(function()
         if ready("actors",(config.AutoDribble or(config.AutoGoalkeeper and config.KeeperAntiRedirect))and .1 or .35) then guarded("actors", refresh_actors) end
         if ready("world", 0.5) then guarded("world", refresh_items) end
         if ready("hazards", 0.3) then guarded("hazards", update_hazards) end
-        if ready("target", 0.08) then
+        if ready("target", mobile_device and .15 or .1)then
             guarded("targets", function()
-                if shot_redirect_enabled() or config.UnsavableShot or config.ShotPreview or config.FeintShot or config.CurveShot then
+                if (shot_redirect_enabled() or config.UnsavableShot or config.ShotPreview or config.FeintShot or config.CurveShot)
+                    and(owns_ball()or modules.ClientShoot.IsCharging()or state.AutoShot or state.FlickVolley or state.VolleyTarget)then
                     local target,goal=select_shot()
                     if not is_goalkeeper()and(owns_ball()or modules.ClientShoot.IsCharging()or state.AutoShot or state.FlickVolley or state.VolleyTarget)then
                         target=choose_shot(target,goal)
@@ -5105,7 +5160,9 @@ local ok, err = xpcall(function()
                 state.ItemTarget = (config.ItemAimbot or config.AutoUseItem) and item_target() or nil
             end)
         end
-        if ready("prediction", config.AutoGoalkeeper and .04 or .1) then guarded("prediction", update_prediction) end
+        if ready("prediction", config.AutoGoalkeeper and config.KeeperMode~="Silent"and .04 or .1)then
+            if config.KeeperMode~="Silent"or config.FlightPath or config.LandingMarker or config.BallMagnet then guarded("prediction",update_prediction)end
+        end
         guarded("automation", automation_step)
     end)
     run_service:BindToRenderStep("AxisIllegalSpinShot",Enum.RenderPriority.Last.Value-10,function()
