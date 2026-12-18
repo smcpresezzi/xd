@@ -1,4 +1,62 @@
 local Sources={
+FieldRules=[====[
+local rules={}
+function rules.Reachable(distance,speed,seconds,latency,radius)
+    local available=math.max(0,seconds-math.clamp(latency or 0,0,.3)-.04)
+    return distance<=math.max(0,speed)*available+(radius or 0)
+end
+function rules.MovingAway(distance,futureDistance,radialVelocity,touching)
+    return not touching and radialVelocity>0 and futureDistance>distance+.5
+end
+function rules.CurveScale(distance)
+    local t=math.clamp((distance-10)/35,0,1)
+    return t*t*(3-2*t)
+end
+function rules.Dock(width,height,size,x,y,count)
+    local scale=math.clamp(size or 1,.65,1.5)
+    local button=math.min(61*scale,(math.max(width,160)-16)/math.max(1,count))
+    local w=math.min(width,button*count+4*math.max(0,count-1)+12)
+    local h=34*scale+8
+    return w,h,math.clamp(x or .98,0,1)*math.max(0,width-w),math.clamp(y or .12,0,1)*math.max(0,height-h),math.max(24,button-2),34*scale
+end
+return rules
+
+]====],
+FastUI=[====[
+return function(source)
+    local first=source:find("            function Page:Turn(Bool)",1,true)
+    local last=first and source:find('            Items["Inactive"]:Connect("MouseButton1Down"',first,true)
+    if not first or not last then return source end
+    local replacement=[==[
+            function Page:Turn(Bool)
+                if self.Active==Bool and Items["Page"].Instance.Visible==Bool then return end
+                self.Active=Bool
+                local page=Items["Page"].Instance
+                page.Parent=self.Window.Items["Content"].Instance
+                page.Position=UDim2New(0,0,0,0)
+                page.Visible=Bool
+                Items["Inactive"].Instance.BackgroundTransparency=Bool and .25 or 1
+                if Bool and not self.AxisPositioned then
+                    self.AxisPositioned=true
+                    task.defer(function()
+                        local count=0
+                        for _,section in pairs(self.Sections)do
+                            for _,element in pairs(section.Elements)do
+                                if Library.Unloaded then return end
+                                element:RefreshPosition(true)
+                                count+=1
+                                if count%8==0 then task.wait()end
+                            end
+                        end
+                    end)
+                end
+            end
+
+]==]
+    return source:sub(1,first-1)..replacement..source:sub(last)
+end
+
+]====],
     FeintStyles=[==[
 return function(context)
     local config,state=context.Config,context.State
@@ -477,6 +535,7 @@ return function(context)
     local config,state,modules=context.Config,context.State,context.Modules
     local player=context.Player
     local extension={}
+    local field_rules=assert(loadstring(context.FieldRules))()
     local charges=setmetatable({},{__mode="k"})
     local shots={}
     local activeKick
@@ -643,6 +702,10 @@ return function(context)
         end
         local humanoid=player.Character:FindFirstChildOfClass("Humanoid")
         if not humanoid then clearCatch()return end
+        local manual=state.ReadManualMove and state.ReadManualMove(player.Character)
+        if typeof(manual)=="Vector3"and manual.Magnitude>.1 then
+            clearCatch()nextCatch=now+.2 return
+        end
         if catchTarget and now<catchUntil then
             local direction=flat(catchTarget-root.Position)
             if direction then
@@ -650,7 +713,8 @@ return function(context)
                 local speed=math.clamp(config.CatchBoostSpeed,20,65)
                 local velocity=root.AssemblyLinearVelocity
                 local remaining=Vector3.new(catchTarget.X-root.Position.X,0,catchTarget.Z-root.Position.Z).Magnitude
-                speed=math.min(speed,remaining/.12)
+                if remaining<=2 then clearCatch()return end
+                speed=math.min(speed,remaining/.16)
                 root.AssemblyLinearVelocity=Vector3.new(direction.X*speed,velocity.Y,direction.Z*speed)
             end
             return
@@ -684,15 +748,17 @@ return function(context)
                 local horizontal=Vector3.new(offset.X,0,offset.Z).Magnitude
                 local upward=(offset.Y-2.5+gravity*t*t*.5)/t
                 local needed=upward>0 and upward*upward/(2*gravity)or 0
-                if horizontal<=range and horizontal<=speed*t and needed<=jumpHeight
+                if horizontal<=range and field_rules.Reachable(horizontal,speed,t,state.Latency and state.Latency.OneWay or state.DribblePing or 0,2)and needed<=jumpHeight
                     and sample.Position.Y>=root.Position.Y+1 then
                     destination=sample.Position contactTime=t height=math.max(6,needed)break
                 end
             end
         end
         if not destination then
-            if landing.Time-serverNow>.8 then
-                destination=landing.Position contactTime=.5
+            local seconds=landing.Time-serverNow
+            local groundDistance=Vector3.new(delta.X,0,delta.Z).Magnitude
+            if seconds>.15 and field_rules.Reachable(groundDistance,speed,seconds,state.Latency and state.Latency.OneWay or state.DribblePing or 0,2)then
+                destination=landing.Position contactTime=math.min(seconds,.8)
             else return end
         end
         if height and grounded then
@@ -933,7 +999,10 @@ end
 return function(context)
     local config=context.Config
     local state=context.State
-    local library=assert(loadstring(game:HttpGet("https://raw.githubusercontent.com/lofaif1234/axisui/main/source/library.lua")))()
+    local uiSource=game:HttpGet("https://raw.githubusercontent.com/lofaif1234/axisui/main/source/library.lua")
+    uiSource=assert(loadstring(context.FastUI))()(uiSource)
+    local library=assert(loadstring(uiSource))()
+    local field_rules=assert(loadstring(context.FieldRules))()
     local playerGui=game:GetService("Players").LocalPlayer.PlayerGui
     local input=game:GetService("UserInputService")
     local runService=game:GetService("RunService")
@@ -1161,6 +1230,15 @@ return function(context)
     toggle(world,"WorldItemESP","World items","ItemColor")
     toggle(world,"ProjectileESP","Projectiles","ProjectileColor")
     local utility=window:Page({Name="Utility",Icon="112148279212860"})
+    if input.TouchEnabled then
+        local touch=utility:Section({Name="Mobile buttons",Side=2})
+        toggle(touch,"MobileActions","Show action buttons")
+        slider(touch,"MobileActionScale","Button size",.65,1.5,.05)
+        slider(touch,"MobileActionX","Horizontal position",0,1,.01)
+        slider(touch,"MobileActionY","Vertical position",0,1,.01)
+        toggle(touch,"MobileAimButton","Aim button")toggle(touch,"MobileFlickButton","Flick button")
+        toggle(touch,"MobileKeeperButton","Keeper button")toggle(touch,"MobileMagnetButton","Magnet button")
+    end
     local connectionSettings=utility:Section({Name="Connection",Side=2})
     toggle(connectionSettings,"PingCompensation","Ping compensation")
     local movement=utility:Section({Name="Movement",Side=1})
@@ -1262,7 +1340,13 @@ return function(context)
             elapsed+=dt
             if elapsed<.2 then return end
             elapsed=0
+            local enabled={ShotAimbot=config.MobileAimButton,FlickShot=config.MobileFlickButton,AutoGoalkeeper=config.MobileKeeperButton,BallMagnet=config.MobileMagnetButton}
+            local count=0 for key in pairs(buttons)do if enabled[key]then count+=1 end end
+            local viewport=workspace.CurrentCamera.ViewportSize
+            local w,h,x,y,bw,bh=field_rules.Dock(viewport.X,viewport.Y,config.MobileActionScale,config.MobileActionX,config.MobileActionY,math.max(1,count))
+            dock.Visible=config.MobileActions and count>0 dock.AnchorPoint=Vector2.zero dock.Position=UDim2.fromOffset(x,y)dock.Size=UDim2.fromOffset(w,h)
             for key,entry in pairs(buttons)do
+                entry.Button.Visible=enabled[key]==true entry.Button.Size=UDim2.fromOffset(bw,bh)
                 entry.Button.BackgroundColor3=config[key]and library.Theme.Accent or library.Theme.Element
                 entry.Button.Text=entry.Label
             end
@@ -1506,6 +1590,7 @@ end
 return M
 ]=]
 }
+local field_rules=assert(loadstring(Sources.FieldRules))()
 local env = getgenv and getgenv() or _G
 local previous_config = env.AxisIllegalSoccer and table.clone(env.AxisIllegalSoccer.Config)
 if env.AxisIllegalSoccer then
@@ -1587,6 +1672,8 @@ local config = {
     AutoVolley = false, AutoVolleyRange = 80, TackleAimbot = false, AutoTackle = false,
     AutoBicycle = false, BicycleRange = 80, AutoFlick = false, AutoFlickRange = 10,
     TackleClosest = false, TackleMode = "Legit", TackleSpeed = false, TackleSpeedMultiplier = 1.5,
+    MobileActions=true,MobileActionScale=1,MobileActionX=.98,MobileActionY=.12,
+    MobileAimButton=true,MobileFlickButton=true,MobileKeeperButton=true,MobileMagnetButton=true,
     AutoDribble = false, AutoGoalkeeper = false, KeeperMode="Automatic", SilentDiveBoost=false, SilentDiveBoostMultiplier=1.2, KeeperClearAimbot = false,
     AutoCallForPass = false, AutoSprint = false, InfiniteStamina = false,
     NoBallSlowdown = false, FullSpeedCharge = false, BallMagnet = false,
@@ -2153,6 +2240,14 @@ local function dribble_threat(root,enemy,now)
         local ends=math.min(lead,constants.HitboxDelaySeconds+constants.HitboxSeconds+(constants.CounterHitGraceSeconds or 0)-elapsed)
         if starts<=ends then
             local forward=slide.GetFlatForward(their_root)
+            if forward then
+                local travelDelta=slide.GetTravel(shown+lead,enemy.Character)-slide.GetTravel(shown,enemy.Character)
+                local relativeVelocity=root.AssemblyLinearVelocity-forward*(travelDelta/math.max(lead,.01))
+                local future=horizontal+Vector3.new(relativeVelocity.X,0,relativeVelocity.Z)*lead
+                local touching=elapsed>=constants.HitboxDelaySeconds and elapsed<=constants.HitboxDelaySeconds+constants.HitboxSeconds
+                    and slide.IsInsideHitbox(their_root,root.Position)
+                if field_rules.MovingAway(distance,future.Magnitude,horizontal:Dot(relativeVelocity),touching)then return false end
+            end
             if forward and dribble_path_hits(root,enemy,forward,elapsed,shown,starts,ends,0) then return true end
             if forward and ping>0 and dribble_path_hits(root,enemy,forward,elapsed,shown,starts,ends,ping) then return true end
         end
@@ -2202,7 +2297,7 @@ local function dribble_step(root)
     end
 end
 
-local function tackle_intercept(root,enemy)
+local function tackle_intercept(root,enemy,automatic)
     if not enemy or enemy.Friendly or not enemy.Root.Parent or not enemy.Character.Parent
         or enemy.Character:GetAttribute("Ragdolled")or enemy.Character:GetAttribute("Dribbling")then return nil end
     local range=is_goalkeeper()and config.KeeperTackleRange or config.TackleRange
@@ -2213,8 +2308,19 @@ local function tackle_intercept(root,enemy)
     local last=first+constants.HitboxSeconds
     local velocity=enemy.Root.AssemblyLinearVelocity
     if velocity.Magnitude>45 then velocity=velocity.Unit*45 end
-    local ping=state.DribblePing or 0
-    local position=enemy.Root.Position+velocity*math.min(ping,.15)
+    local ping=timing and timing.Lead()or state.DribblePing or 0
+    local position=enemy.Root.Position+velocity*math.min(ping,.2)
+    if automatic then
+        local distance=Vector3.new(position.X-root.Position.X,0,position.Z-root.Position.Z).Magnitude
+        local extent=modules.Hitboxes.SlideTackle.Size.Magnitude*.5
+        local totalReach=slide.GetTravel(last,local_player.Character)+extent
+        if distance>totalReach then return nil end
+        local offset=position-root.Position
+        if offset.Magnitude>.01 then
+            local away=velocity:Dot(offset.Unit)
+            if distance+math.max(0,away)*first>totalReach then return nil end
+        end
+    end
     local best,bestTime
     for _,lead in {first,(first+last)*.5,last}do
         local direction=flat(position+velocity*lead-root.Position)
@@ -2234,7 +2340,7 @@ local function tackle_intercept(root,enemy)
             end
         end
     end
-    if not best and config.TackleMode=="Blatant"then best=flat(position+velocity*.2-root.Position)end
+    if not best and not automatic and config.TackleMode=="Blatant"then best=flat(position+velocity*.2-root.Position)end
     return best,bestTime
 end
 
@@ -2250,7 +2356,14 @@ local function tackle_steering(root,enemy,elapsed)
     local velocity=enemy.Root.AssemblyLinearVelocity
     if velocity.Magnitude>45 then velocity=velocity.Unit*45 end
     local lead=math.clamp(constants.HitboxDelaySeconds-elapsed,.03,.2)
-    return flat(enemy.Root.Position+velocity*lead-root.Position)
+    local predicted=enemy.Root.Position+velocity*lead
+    if not is_goalkeeper()then
+        local remaining=modules.SlideTackle.GetTravel(endAt,local_player.Character)-modules.SlideTackle.GetTravel(elapsed,local_player.Character)
+        local extent=modules.Hitboxes.SlideTackle.Size.Magnitude*.5
+        local delta=predicted-root.Position
+        if Vector3.new(delta.X,0,delta.Z).Magnitude>remaining+extent then return nil end
+    end
+    return flat(predicted-root.Position)
 end
 
 local function item_target()
@@ -2347,7 +2460,7 @@ local function shot_curve(target,charge)
             if moving*away<0 then desired+=math.min(math.abs(moving)*flight*.12,1.5)end
     end
     desired=math.clamp(desired,.15,math.max(.3,math.min(6,mouth.HalfWidth*.38)))
-    desired*=math.clamp((distance-10)/25,0,1)
+    desired*=field_rules.CurveScale(distance)
     local scaled=modules.Shoot.GetPowerScaledCurve(1,charge,character)
     local baseSpin=modules.KickCore.GetSideSpin(character,movement,0)or 0
     local fullSpin=(modules.KickCore.GetSideSpin(character,movement,scaled)or 0)-baseSpin
@@ -3409,11 +3522,43 @@ local function install_hooks()
             local origin=launch_position("Shot",args[2],args[1])
             local function safe(candidate,curve,from)
                 if not mouth or not from then return false end
-                local ok,crossing=pcall(predict_shot_crossing,from,candidate,args[1],goal,curve or 0,args[6])
+                local ok,crossing,arrival=pcall(predict_shot_crossing,from,candidate,args[1],goal,curve or 0,args[6])
                 if not ok or typeof(crossing)~="Vector3"then return false end
                 local margin=shot_clearance()+.3
-                return math.abs((crossing-mouth.PlanePosition):Dot(mouth.Lateral))<=math.max(0,mouth.HalfWidth-margin)
+                local inside=math.abs((crossing-mouth.PlanePosition):Dot(mouth.Lateral))<=math.max(0,mouth.HalfWidth-margin)
                     and crossing.Y>=mouth.BottomY+margin and crossing.Y<=mouth.TopY-margin-1
+                if not inside then return false end
+                local boundary=shot_boundary()
+                local lobby=workspace:FindFirstChild("Lobby")
+                if lobby and goal:IsDescendantOf(lobby)then boundary=modules.PracticeBoundary.GetIfReady()or boundary end
+                if not boundary then return false end
+                local serverNow=modules.Clock.GetSmoothedServerTime()
+                local spin=raw_spin(local_player.Character,candidate,args[6],curve or 0,args[1])
+                local flight=modules.Physics.NewState(from,candidate,modules.Physics.BallRadius,serverNow,spin)
+                flight.LastKickerUserId=local_player.UserId
+                if type(arrival)~="number"then return false end
+                local params=RaycastParams.new()params.FilterType=Enum.RaycastFilterType.Exclude
+                params.FilterDescendantsInstances={local_player.Character,workspace.CurrentCamera,goal.Parent}
+                local ignored=params.FilterDescendantsInstances
+                for _,actor in ipairs(state.Actors)do ignored[#ignored+1]=actor.Character end
+                params.FilterDescendantsInstances=ignored
+                params.RespectCanCollide=true
+                local previous=from
+                for i=1,6 do
+                    local elapsed=math.max(0,arrival-serverNow-.03)*i/6
+                    local sample=modules.Physics.GetStateAtTime(flight,serverNow+elapsed,boundary)
+                    if not sample then return false end
+                    local delta=sample.Position-previous
+                    if delta.Magnitude>.001 and workspace:Raycast(previous,delta,params)then return false end
+                    for _,actor in ipairs(state.Actors)do
+                        if not actor.Keeper and actor.Root.Parent and not actor.Character:GetAttribute("Ragdolled")then
+                            local drift=actor.Root.AssemblyLinearVelocity*math.min(elapsed,.25)
+                            if modules.Hitboxes.GetSegmentEnterAlpha({CFrame=actor.Root.CFrame},modules.Hitboxes.Receive,previous-drift,sample.Position-drift)~=nil then return false end
+                        end
+                    end
+                    previous=sample.Position
+                end
+                return true
             end
             if mouth and not safe(velocity,args[12],origin)then
                 local target=state.PrivateEditor and state.PrivateEditor.Enabled and state.PrivateEditor.FinalTarget()
@@ -3725,6 +3870,7 @@ local function install_hooks()
         end
     end)
     patch(modules.CharacterControllers, "GetMoveCommand", function(original)
+        state.ReadManualMove=original
         return function(character, ...)
             if character == local_player.Character then
                 if state.CatchDirection then return state.CatchDirection end
@@ -4882,7 +5028,7 @@ local function automation_step()
                 and(ball-root.Position).Magnitude<=config.MagnetRange)then
                 for _, actor in state.Actors do
                     if actor.UserId==owner and not actor.Friendly then
-                        local direction=tackle_intercept(root,actor)
+                        local direction=tackle_intercept(root,actor,not is_goalkeeper())
                         local input=direction and modules.Controls.CreateInput("Tackle")
                         if input then
                             state.AutomaticTackleDirection=direction
@@ -5016,7 +5162,7 @@ local function set_config(key,value)
     end
 end
 local function build_ui()
-    local ui=assert(loadstring(Sources.UI))()({Config=config,State=state,Set=set_config,Unload=unload,Connect=connect,
+    local ui=assert(loadstring(Sources.UI))()({Config=config,State=state,Set=set_config,Unload=unload,Connect=connect,FastUI=Sources.FastUI,FieldRules=Sources.FieldRules,
         TriggerFlickTech=function()if flickTech then guarded("flick tech",flickTech.Begin)end end,
         CancelShot=function()
             lateCancel.Clear(false)
@@ -5104,7 +5250,7 @@ local ok, err = xpcall(function()
     env.AxisIllegalSoccer.Timing=timing
     set_config("InfiniteStamina",config.InfiniteStamina)
     env.AxisIllegalSoccer.Appearance=appearance
-    extensions=assert(loadstring(Sources.Extensions))()({Config=config,State=state,Modules=modules,Player=local_player,
+    extensions=assert(loadstring(Sources.Extensions))()({Config=config,State=state,Modules=modules,Player=local_player,FieldRules=Sources.FieldRules,
         Connect=connect,CanAct=can_act,OwnsBall=owns_ball,IsGoalkeeper=is_goalkeeper})
     env.AxisIllegalSoccer.Extensions=extensions
     flickTech=assert(loadstring(Sources.Tech))()({Config=config,State=state,Modules=modules,Player=local_player,Input=input_service,
