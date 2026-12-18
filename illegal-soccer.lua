@@ -1236,8 +1236,10 @@ return function(context)
         slider(touch,"MobileActionScale","Button size",.65,1.5,.05)
         slider(touch,"MobileActionX","Horizontal position",0,1,.01)
         slider(touch,"MobileActionY","Vertical position",0,1,.01)
-        toggle(touch,"MobileAimButton","Aim button")toggle(touch,"MobileFlickButton","Flick button")
-        toggle(touch,"MobileKeeperButton","Keeper button")toggle(touch,"MobileMagnetButton","Magnet button")
+        toggle(touch,"MobileAimButton","Show button 1")toggle(touch,"MobileFlickButton","Show button 2")
+        toggle(touch,"MobileKeeperButton","Show button 3")toggle(touch,"MobileMagnetButton","Show button 4")
+        local choices={"None","Aim","Flick shot","Goalkeeper","Ball magnet","Auto dribble","Auto tackle","Auto kick","Catch the ball","Feint shot","Curve shot","Spin shoot","Flick tech","Auto pass","Auto sprint","Speed boost"}
+        for i=1,4 do dropdown(touch,"MobileSlot"..i,"Button "..i.." action",choices)end
     end
     local connectionSettings=utility:Section({Name="Connection",Side=2})
     toggle(connectionSettings,"PingCompensation","Ping compensation")
@@ -1317,7 +1319,11 @@ return function(context)
         layout.Padding=UDim.new(0,4)
         layout.Parent=dock
         local buttons={}
-        for _,entry in ipairs({{"ShotAimbot","Aim"},{"FlickShot","Flick"},{"AutoGoalkeeper","Keeper"},{"BallMagnet","Magnet"}})do
+        local assignments={Aim="ShotAimbot",["Flick shot"]="FlickShot",Goalkeeper="AutoGoalkeeper",["Ball magnet"]="BallMagnet",
+            ["Auto dribble"]="AutoDribble",["Auto tackle"]="AutoTackle",["Auto kick"]="AutoKick",["Catch the ball"]="CatchBall",
+            ["Feint shot"]="FeintShot",["Curve shot"]="CurveShot",["Spin shoot"]="SpinShot",["Flick tech"]="FlickTech",
+            ["Auto pass"]="AutoPass",["Auto sprint"]="AutoSprint",["Speed boost"]="SpeedBoost"}
+        for slot,entry in ipairs({{"ShotAimbot","Aim"},{"FlickShot","Flick"},{"AutoGoalkeeper","Keeper"},{"BallMagnet","Magnet"}})do
             local key,label=entry[1],entry[2]
             local button=Instance.new("TextButton")
             button.Name=key
@@ -1329,10 +1335,11 @@ return function(context)
             button.Font=Enum.Font.GothamMedium
             button.Text=label
             button.Parent=dock
-            buttons[key]={Button=button,Label=label}
+            buttons[key]={Button=button,Label=label,Slot=slot}
             context.Connect(button.Activated,function()
-                local control=controls[key]
-                if control then control:Set(not config[key])end
+                local selected=assignments[config["MobileSlot"..slot]]
+                local control=selected and controls[selected]
+                if control then control:Set(not config[selected])end
             end)
         end
         local elapsed=0
@@ -1341,14 +1348,17 @@ return function(context)
             if elapsed<.2 then return end
             elapsed=0
             local enabled={ShotAimbot=config.MobileAimButton,FlickShot=config.MobileFlickButton,AutoGoalkeeper=config.MobileKeeperButton,BallMagnet=config.MobileMagnetButton}
-            local count=0 for key in pairs(buttons)do if enabled[key]then count+=1 end end
+            local count=0 for key,entry in pairs(buttons)do if enabled[key]and assignments[config["MobileSlot"..entry.Slot]]then count+=1 end end
             local viewport=workspace.CurrentCamera.ViewportSize
             local w,h,x,y,bw,bh=field_rules.Dock(viewport.X,viewport.Y,config.MobileActionScale,config.MobileActionX,config.MobileActionY,math.max(1,count))
             dock.Visible=config.MobileActions and count>0 dock.AnchorPoint=Vector2.zero dock.Position=UDim2.fromOffset(x,y)dock.Size=UDim2.fromOffset(w,h)
             for key,entry in pairs(buttons)do
-                entry.Button.Visible=enabled[key]==true entry.Button.Size=UDim2.fromOffset(bw,bh)
-                entry.Button.BackgroundColor3=config[key]and library.Theme.Accent or library.Theme.Element
-                entry.Button.Text=entry.Label
+                local label=config["MobileSlot"..entry.Slot]
+                local selected=assignments[label]
+                entry.Button.Visible=enabled[key]==true and selected~=nil entry.Button.Size=UDim2.fromOffset(bw,bh)
+                entry.Button.TextScaled=true
+                entry.Button.BackgroundColor3=selected and config[selected]and library.Theme.Accent or library.Theme.Element
+                entry.Button.Text=label or entry.Label
             end
         end)
     end
@@ -1673,6 +1683,7 @@ local config = {
     AutoBicycle = false, BicycleRange = 80, AutoFlick = false, AutoFlickRange = 10,
     TackleClosest = false, TackleMode = "Legit", TackleSpeed = false, TackleSpeedMultiplier = 1.5,
     MobileActions=true,MobileActionScale=1,MobileActionX=.98,MobileActionY=.12,
+    MobileSlot1="Aim",MobileSlot2="Flick shot",MobileSlot3="Goalkeeper",MobileSlot4="Ball magnet",
     MobileAimButton=true,MobileFlickButton=true,MobileKeeperButton=true,MobileMagnetButton=true,
     AutoDribble = false, AutoGoalkeeper = false, KeeperMode="Automatic", SilentDiveBoost=false, SilentDiveBoostMultiplier=1.2, KeeperClearAimbot = false,
     AutoCallForPass = false, AutoSprint = false, InfiniteStamina = false,
