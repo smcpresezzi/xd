@@ -422,13 +422,12 @@ return function(context)
     local function releaseSyntheticJump()
         if physicalJumpDown()then return false end
         modules.Movement.ReleaseJump()
-        if modules.Movement.SetJumpStateBlocked then modules.Movement.SetJumpStateBlocked("HeldJump",false)end
         return true
     end
     local function clear(cancel)
         local session=active
         active=nil
-        if session and(session.JumpHeld or session.PreparedJump)then pcall(releaseSyntheticJump)end
+        if session and session.JumpHeld then pcall(releaseSyntheticJump)end
         if session and session.Input and cancel and modules.ClientShoot.IsCharging()then
             pcall(modules.ClientShoot.CancelCharge)
         end
@@ -479,13 +478,20 @@ return function(context)
         end
         if session.Stage=="Jump"then
             if now<session.JumpAt then return end
-            if not session.PreparedJump then
-                if not releaseSyntheticJump()then return end
-                session.PreparedJump=true
-            end
+            if physicalJumpDown()then return end
             if modules.Movement.Jump()then
-                session.JumpHeld=true session.JumpReleaseAt=now+.2 session.Stage="Air"session.JumpedAt=now
+                session.JumpHeld=true session.JumpReleaseAt=now+.2 session.Stage="Lift"session.JumpRequestedAt=now
             elseif now>session.JumpAt+.25 then state.Errors["flick tech jump"]="Native jump request rejected"clear(true)end
+            return
+        end
+        if session.Stage=="Lift"then
+            local root=humanoid.RootPart
+            local grounded=modules.CharacterControllers.IsGrounded(session.Character,humanoid)
+            if root and root.AssemblyLinearVelocity.Y>0 and not grounded then
+                session.Stage="Air"session.JumpedAt=now
+            elseif now-session.JumpRequestedAt>.75 then
+                state.Errors["flick tech jump"]="Jump did not launch"clear(true)
+            end
             return
         end
         if session.Stage=="Air"then
@@ -3756,6 +3762,8 @@ local function install_hooks()
     end)
     patch(modules.ClientShoot, "HandleInputEnded", function(original)
         return function(input, ...)
+            local kickInput=input~=nil and modules.Controls.IsInput("Kick",input)
+            if not kickInput or(state.ShotInput and state.ShotInput~=input)then return original(input,...)end
             if spinShot then spinShot.Finish()end
             if state.FlickTechShot or state.AutoKickInput or is_goalkeeper()then return original(input,...)end
             if modules.Controls.IsInput("Kick",input)and lateCancel.AutoQueue()then return true end
