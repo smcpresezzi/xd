@@ -1,4 +1,80 @@
 local Sources={
+FieldTracking=[====[
+return function(modules)
+    local tracker={}
+    local function finite(value)
+        return type(value)=="number"and value==value and math.abs(value)<math.huge
+    end
+    local function vector(value)
+        return typeof(value)=="Vector3"and finite(value.X)and finite(value.Y)and finite(value.Z)
+    end
+    function tracker.Read(ahead)
+        local id=modules.Renderer.GetMatchBallId()
+        if id==nil or modules.Renderer.GetOwnedUserId()~=nil then return nil end
+        local raw,boundary=modules.Renderer.GetAuthoritativeMovementState()
+        if not raw or not boundary then return nil end
+        local now=modules.Clock.GetSmoothedServerTime()
+        if not finite(now)then return nil end
+        local ok,current=pcall(modules.Physics.GetStateAtTime,raw,now+(ahead or 0),boundary)
+        if not ok then return nil,tostring(current)end
+        if not current or not vector(current.Position)or not vector(current.Velocity)then return nil end
+        if modules.Renderer.GetMatchBallId()~=id or modules.Renderer.GetOwnedUserId()~=nil then return nil end
+        return {Id=id,Raw=raw,State=current,Boundary=boundary,Time=now,Flight=raw.FlightStartedAt or raw.StartedAt}
+    end
+    function tracker.Clear(state)
+        table.clear(state.Points)table.clear(state.Bounces)
+        state.BallState=nil state.Boundary=nil state.BallTime=nil state.Landing=nil
+        state.Crossing=nil state.NextPathAt=nil state.FieldBallId=nil state.FieldBallFlight=nil
+        state.MagnetDirection=nil
+    end
+    function tracker.Update(state,config,mobile)
+        if not(config.FlightPath or config.LandingMarker or config.BallMagnet)then tracker.Clear(state)return end
+        local sample,err=tracker.Read()
+        if not sample then
+            tracker.Clear(state)
+            state.Errors["field ball tracking"]=err
+            return
+        end
+        state.Errors["field ball tracking"]=nil
+        local changed=state.FieldBallId~=sample.Id or state.FieldBallFlight~=sample.Flight
+            or state.Boundary~=sample.Boundary
+        if changed then tracker.Clear(state)end
+        state.FieldBallId=sample.Id state.FieldBallFlight=sample.Flight
+        state.BallState=sample.State state.Boundary=sample.Boundary state.BallTime=sample.Time
+        local seconds=tonumber(config.FlightPathSeconds)or 3
+        if not finite(seconds)then seconds=3 end
+        seconds=math.clamp(seconds,.1,10)
+        local now=os.clock()
+        local refresh=changed or state.PathEnabled~=config.FlightPath or state.PathSeconds~=seconds
+            or state.LandingEnabled~=config.LandingMarker or now>=(state.NextPathAt or 0)
+        if not config.FlightPath then table.clear(state.Points)table.clear(state.Bounces)end
+        if not config.LandingMarker then state.Landing=nil end
+        if not refresh then return end
+        if config.FlightPath then
+            table.clear(state.Points)table.clear(state.Bounces)
+            state.Points[1]=sample.State.Position
+            local previous=sample.State
+            local step=math.max(mobile and .1 or .06,seconds/(mobile and 40 or 72))
+            for i=1,math.ceil(seconds/step)do
+                local ok,nextState=pcall(modules.Physics.GetStateAtTime,previous,sample.Time+math.min(i*step,seconds),sample.Boundary)
+                if not ok or not nextState or not vector(nextState.Position)or not vector(nextState.Velocity)then break end
+                state.Points[#state.Points+1]=nextState.Position
+                if previous.Velocity.Y<-.5 and nextState.Velocity.Y>.5 then state.Bounces[#state.Bounces+1]=nextState.Position end
+                previous=nextState
+                if nextState.Mode=="Resting"then break end
+            end
+        end
+        if config.LandingMarker then
+            local ok,landing=pcall(modules.Physics.GetLanding,sample.State,sample.Boundary,sample.Time,seconds)
+            state.Landing=ok and landing and vector(landing.Position)and finite(landing.Time)and landing or nil
+        end
+        state.NextPathAt=now+(mobile and .15 or .1)
+        state.PathEnabled=config.FlightPath state.PathSeconds=seconds state.LandingEnabled=config.LandingMarker
+    end
+    return tracker
+end
+
+]====],
 FieldRules=[====[
 local rules={}
 function rules.Reachable(distance,speed,seconds,latency,radius)
@@ -456,8 +532,11 @@ return function(context)
         context.Prepare()
         local followup=math.clamp(tonumber(config.FlickTechShotDelay)or 150,0,500)/1000
         local contactSeconds=modules.RainbowFlick.GetLaunchNoTouchSeconds(player.Character)
+        local constants=modules.KickPowerups.GetChargeConstants(player.Character,modules.KickCore.Constants)
+        local lifetime=modules.RainbowFlick.Constants.BallDetachSeconds+math.max(.25,contactSeconds-.06)
+            +.75+followup+(constants.MaximumChargeSeconds or 1)+(constants.FullChargeGraceSeconds or 0)+.5
         active={Character=player.Character,JumpAt=now+modules.RainbowFlick.Constants.BallDetachSeconds+math.max(.25,contactSeconds-.06),ShotDelay=followup,
-            Expires=now+2.2,Stage="Jump"}
+            Expires=now+math.max(2.2,lifetime),Stage="Jump"}
         state.FlickTechActive=true
         state.Errors["flick tech"]=nil state.Errors["flick tech jump"]=nil
         return true
@@ -489,6 +568,7 @@ return function(context)
             local grounded=modules.CharacterControllers.IsGrounded(session.Character,humanoid)
             if root and root.AssemblyLinearVelocity.Y>0 and not grounded then
                 session.Stage="Air"session.JumpedAt=now
+                session.Expires=math.max(session.Expires,now+session.ShotDelay+1)
             elseif now-session.JumpRequestedAt>.75 then
                 state.Errors["flick tech jump"]="Jump did not launch"clear(true)
             end
@@ -500,6 +580,7 @@ return function(context)
                 if now-session.JumpedAt>.25 then clear(true)end
                 return
             end
+            if modules.ClientShoot.IsCharging()or modules.Pass.IsCharging()then clear(false)return end
             local owns=context.OwnsBall()
             local evaluation=not owns and modules.Volley.GetEvaluation(session.Character)or nil
             if not owns and not evaluation then return end
@@ -511,6 +592,8 @@ return function(context)
             if not ok then state.Errors["flick tech shot"]=tostring(err)clear(true)return end
             if modules.ClientShoot.IsCharging()then
                 session.Stage="Shot"session.ShotAt=now
+                local constants=modules.KickPowerups.GetChargeConstants(session.Character,modules.KickCore.Constants)
+                session.Expires=math.max(session.Expires,now+(constants.MaximumChargeSeconds or 1)+(constants.FullChargeGraceSeconds or 0)+.5)
 
             else
                 pcall(modules.ClientShoot.HandleInputEnded,input)
@@ -1808,6 +1891,7 @@ local modules = {
     Remotes = module("Modules.Remotes"),
     GoalEffects = module("Client.Gameplay.Visual.GoalEffect"),
 }
+local fieldTracking=assert(loadstring(Sources.FieldTracking))()(modules)
 local tackle_constants=modules.SlideTackle.Constants
 local original_tackle_distance=tackle_constants.Distance
 local original_tackle_dash=tackle_constants.StartupDashDistance
@@ -4245,6 +4329,7 @@ local function render_esp()
 end
 
 local function update_prediction()
+    if not is_goalkeeper()then return fieldTracking.Update(state,config,mobile_device)end
     if not (config.FlightPath or config.LandingMarker or config.AutoGoalkeeper or config.BallMagnet) then
         table.clear(state.Points)
         table.clear(state.Bounces)
@@ -4767,7 +4852,11 @@ local function magnet_step()
         return
     end
     local predicted=position
-    if not owner and state.BallState and state.Boundary then
+    if not owner and not is_goalkeeper()then
+        local snapshot=fieldTracking.Read(.08)
+        if not snapshot then state.MagnetDirection=nil return end
+        predicted=snapshot.State.Position
+    elseif not owner and state.BallState and state.Boundary then
         local now=modules.Clock.GetSmoothedServerTime()
         predicted=modules.Physics.GetStateAtTime(state.BallState,now+.08,state.Boundary).Position
     end
