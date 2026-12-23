@@ -644,13 +644,9 @@ return function(context)
     local function chargeConstants(character)
         return modules.KickPowerups.GetChargeConstants(character,modules.KickCore.Constants)
     end
-    local function fullPower(character,seconds)
-        return modules.KickCore.IsFullPower(seconds,chargeConstants(character),modules.KickPowerups.GetMultiplier(character))
-    end
     local function onEffect(kind,userId,passType,animation,seconds,aim,other,velocity,started)
         if type(userId)~="number"or userId==player.UserId then return end
         if kind=="KickChargeStarted"or kind=="KickChargeUpdated"then
-            if passType~="Shot"then shots[userId]={PassType=passType,At=workspace:GetServerTimeNow()}return end
             local time=workspace:GetServerTimeNow()
             shots[userId]={Start=type(velocity)=="number"and math.min(time,velocity)or time-math.max(0,type(seconds)=="number"and seconds or 0),At=time,PassType=passType}
         elseif kind=="KickReleased"then
@@ -669,16 +665,16 @@ return function(context)
     function extension.ChargedKickThreat(enemy,charging,lead)
         local now=workspace:GetServerTimeNow()
         local record=shots[enemy.UserId]
-        if record and record.PassType~="Shot"then return false end
         if record and record.Released then
-            return now-record.Released<=math.clamp(.12+(state.DribblePing or 0),.12,.25)and fullPower(enemy.Character,record.Seconds)
+            return now-record.Released<=math.clamp(.12+(state.DribblePing or 0),.12,.25)
         end
         if record and record.Start and now-record.At<1 then charging=true end
         if not charging then charges[enemy.Character]=nil return false end
         local seen=charges[enemy.Character]
         if not seen then seen=now charges[enemy.Character]=seen end
         local elapsed=record and now-record.Start or now-seen
-        return fullPower(enemy.Character,elapsed+math.min(config.PingCompensation and(tonumber(lead)or 0)or 0,.08))
+        local minimum=record and record.PassType=="Shot"and modules.KickCore.GetMinimumReleaseSeconds(chargeConstants(enemy.Character))or .08
+        return elapsed+math.min(config.PingCompensation and(tonumber(lead)or 0)or 0,.08)>=minimum
     end
     local function clearKick(cancel)
         local owned=activeKick
@@ -2307,6 +2303,20 @@ local function dribble_path_hits(root,enemy,forward,elapsed,shown,starts,ends,la
     return false
 end
 
+local function dribble_direction(root,enemy)
+    local facing=enemy.Root.CFrame.LookVector
+    local forward=Vector3.new(facing.X,0,facing.Z)
+    if forward.Magnitude<.01 then return nil end
+    local lateral=Vector3.new(-forward.Z,0,forward.X).Unit
+    local offset=root.Position-enemy.Root.Position
+    local side=offset:Dot(lateral)
+    if math.abs(side)<.1 and state.ReadManualMove then
+        local move=state.ReadManualMove(local_player.Character)
+        if typeof(move)=="Vector3"then side=move:Dot(lateral)end
+    end
+    return lateral*(side<0 and -1 or 1)
+end
+
 local function dribble_threat(root,enemy,now)
     local character=enemy.Character
     local their_root=enemy.Root
@@ -2349,8 +2359,8 @@ local function dribble_threat(root,enemy,now)
                     and slide.IsInsideHitbox(their_root,root.Position)
                 if field_rules.MovingAway(distance,future.Magnitude,horizontal:Dot(relativeVelocity),touching)then return false end
             end
-            if forward and dribble_path_hits(root,enemy,forward,elapsed,shown,starts,ends,0) then return true end
-            if forward and ping>0 and dribble_path_hits(root,enemy,forward,elapsed,shown,starts,ends,ping) then return true end
+            if forward and dribble_path_hits(root,enemy,forward,elapsed,shown,starts,ends,0) then return dribble_direction(root,enemy)end
+            if forward and ping>0 and dribble_path_hits(root,enemy,forward,elapsed,shown,starts,ends,ping) then return dribble_direction(root,enemy)end
         end
     end
     if chargedThreat then
@@ -2364,7 +2374,7 @@ local function dribble_threat(root,enemy,now)
             local from=root.Position
             local to=from+(root.AssemblyLinearVelocity-velocity)*lead
             if modules.Hitboxes.ContainsPoint(frame,grown,from)
-                or modules.Hitboxes.GetSegmentEnterAlpha(frame,grown,from,to)~=nil then return true end
+                or modules.Hitboxes.GetSegmentEnterAlpha(frame,grown,from,to)~=nil then return dribble_direction(root,enemy)end
         end
     end
     return false
@@ -2378,22 +2388,26 @@ local function dribble_step(root)
     state.DribblePing=timing and timing.Lead()or 0
     for _,enemy in ipairs(state.Actors)do
         if not enemy.Friendly and enemy.Root.Parent
-            and(enemy.Root.Position-root.Position).Magnitude<=config.DribbleRange+3
-            and dribble_threat(root,enemy,now)then
-            state.AutomaticDribble=true
-            local ok,started=pcall(dribble_tap)
-            state.AutomaticDribble=false
-            if not ok then state.Errors["auto dribble"]=tostring(started)end
-            if ok and started then
-                state.NextDribbleAt=now+.08
-                state.ShotInput=nil state.AutoShot=false state.FullChargeAt=nil
-                state.PassInput=nil state.PassTarget=nil state.PassPoint=nil
-                state.FeintActive=false state.FeintCommitted=false
-                state.CommittedShotAt=nil state.CommittedShotVelocity=nil
-            else
-                state.NextDribbleAt=now+.04
+            and(enemy.Root.Position-root.Position).Magnitude<=config.DribbleRange+3 then
+            local direction=dribble_threat(root,enemy,now)
+            if direction then
+                state.DribbleDirection=direction
+                state.AutomaticDribble=true
+                local ok,started=pcall(dribble_tap)
+                state.AutomaticDribble=false
+                state.DribbleDirection=nil
+                if not ok then state.Errors["auto dribble"]=tostring(started)end
+                if ok and started then
+                    state.NextDribbleAt=now+.08
+                    state.ShotInput=nil state.AutoShot=false state.FullChargeAt=nil
+                    state.PassInput=nil state.PassTarget=nil state.PassPoint=nil
+                    state.FeintActive=false state.FeintCommitted=false
+                    state.CommittedShotAt=nil state.CommittedShotVelocity=nil
+                else
+                    state.NextDribbleAt=now+.04
+                end
+                return
             end
-            return
         end
     end
 end
@@ -3793,6 +3807,9 @@ local function install_hooks()
     patch(modules.DodgeAction,"GetDashDirection",function(original)
         return function(character,...)
             local direction=original(character,...)
+            if character==local_player.Character and state.AutomaticDribble and state.DribbleDirection then
+                return state.DribbleDirection
+            end
             if character==local_player.Character and(state.AutomaticDribble or state.LateCancelExecuting)
                 and(typeof(direction)~="Vector3"or direction.Magnitude<.001)then
                 local root=local_root()
