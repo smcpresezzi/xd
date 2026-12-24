@@ -1479,6 +1479,343 @@ return function(context)
     return controller
 end
 ]==],
+    Identity=[=[
+return function(context)
+    local config=context.Config
+    local player=context.Player
+    local gui=player:WaitForChild("PlayerGui")
+    local streakSettings=context.Modules.WinStreakSettings
+    local playerSettings=context.Modules.PlayerSettings
+    local nametagTemplate=context.Modules.NametagTemplate
+    local ownTagSetting=playerSettings.Names.ShowOwnNametag
+    local records={Name=setmetatable({},{__mode="k"}),Level=setmetatable({},{__mode="k"}),Streak=setmetatable({},{__mode="k"})}
+    local levelLabels=setmetatable({},{__mode="k"})
+    local fallbackTag
+    local originalStreak,appliedStreak,streakCaptured
+    local originalTagSetting,forcedTag
+    local nextNameScan=0
+    local controller={}
+    local function child(root,...)
+        for index=1,select("#",...)do
+            root=root and root:FindFirstChild(select(index,...))
+        end
+        return root
+    end
+    local function put(group,object,property,value)
+        if not object or not object.Parent then return end
+        local properties=group[object]
+        if not properties then properties={}group[object]=properties end
+        local current=object[property]
+        local record=properties[property]
+        if not record then record={Original=current}properties[property]=record
+        elseif current~=record.Last then record.Original=current end
+        if current~=value then object[property]=value end
+        record.Last=value
+    end
+    local function restore(group)
+        for object,properties in pairs(group)do
+            if object.Parent then
+                for property,record in pairs(properties)do
+                    if object[property]==record.Last then object[property]=record.Original end
+                end
+            end
+            group[object]=nil
+        end
+    end
+    local function clearLevelLabels()
+        for label in pairs(levelLabels)do
+            if label.Parent then label:Destroy()end
+            levelLabels[label]=nil
+        end
+        if fallbackTag then fallbackTag:Destroy()fallbackTag=nil end
+    end
+    local function syncOwnTag(active)
+        if active and not forcedTag then
+            originalTagSetting=playerSettings.GetLocal(ownTagSetting)
+            if originalTagSetting~=true then
+                playerSettings.SetLocal(ownTagSetting,true)
+                forcedTag=true
+            end
+        elseif not active and forcedTag then
+            if playerSettings.GetLocal(ownTagSetting)==true then
+                playerSettings.SetLocal(ownTagSetting,originalTagSetting)
+            end
+            originalTagSetting=nil forcedTag=nil
+        end
+    end
+    local function ownProfile(content,name)
+        local card=child(content,"Left","Card")
+        local handle=card and card:FindFirstChild("Handle",true)
+        return handle and(handle.Text=="@"..player.Name or handle.Text=="@"..name)
+    end
+    local function ownNameSurface(object,name)
+        local tags=gui:FindFirstChild("Nametags")
+        local character=player.Character
+        local node=object
+        for _=1,7 do
+            if not node then break end
+            if node:IsA("BillboardGui")and node.Parent==tags then
+                local adornee=node.Adornee
+                return adornee and character and(adornee==character or adornee:IsDescendantOf(character))
+            end
+            local user=node:FindFirstChild("User")
+            local score=node:FindFirstChild("Score")
+            local username=user and user:FindFirstChild("Username")
+            if score and username then
+                return username.Text=="@"..player.Name or username.Text=="@"..name
+            end
+            local title=node:FindFirstChild("Title")
+            username=node:FindFirstChild("Username")
+            if title and username then
+                return username.Text=="@"..player.Name or username.Text=="@"..name
+                    or username.Text==player.Name or username.Text==name
+            end
+            node=node.Parent
+        end
+        return true
+    end
+    local function nameStep(name)
+        local display=player.DisplayName
+        local humanoid=player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+        local characterName=humanoid and humanoid.DisplayName or display
+        local function convert(value)
+            if value==display or value==characterName or value==player.Name then return name end
+            if value=="@"..player.Name then return "@"..name end
+            if display~=""and value:sub(1,#display)==display and value:find("Profile",#display+1,true)then
+                return name..value:sub(#display+1)
+            end
+            return nil
+        end
+        local targets={}
+        local function add(object)
+            if object and(object:IsA("TextLabel")or object:IsA("TextButton"))then targets[#targets+1]=object end
+        end
+        local function scan(root)
+            if not root then return end
+            for _,object in ipairs(root:GetDescendants())do add(object)end
+        end
+        local tags=gui:FindFirstChild("Nametags")
+        if tags then
+            for _,billboard in ipairs(tags:GetChildren())do
+                if billboard:IsA("BillboardGui")then add(child(billboard,"Scale","DisplayName"))end
+            end
+        end
+        local profile=child(gui:FindFirstChild("Profile"),"YYCenter","Offset","Profile","Content")
+        if profile then
+            add(profile:FindFirstChild("Title"))
+            local card=child(profile,"Left","Card")
+            if card then add(card:FindFirstChild("DisplayName",true))add(card:FindFirstChild("Handle",true))end
+        end
+        for _,screen in ipairs(gui:GetChildren())do
+            if screen.Name:sub(1,11)=="Leaderboard"and screen.Enabled then
+                local frame=screen:FindFirstChild("Frame")
+                local function row(object)
+                    add(child(object,"User","DisplayName"))
+                    add(child(object,"User","Username"))
+                end
+                row(frame and frame:FindFirstChild("You"))
+                local scale=child(frame,"List","ScrollingFrame","Scale")
+                if scale then for _,object in ipairs(scale:GetChildren())do row(object)end end
+            elseif(screen.Name=="Scoreboard"or screen.Name=="MatchResults")and screen.Enabled then
+                scan(screen)
+            end
+        end
+        for _,object in ipairs(targets)do
+            if object:IsA("TextLabel")or object:IsA("TextButton")then
+                local properties=records.Name[object]
+                local record=properties and properties.Text
+                local current=object.Text
+                local source=record and current==record.Last and record.Original or current
+                local replacement=ownNameSurface(object,name)and convert(source)or nil
+                if replacement then
+                    put(records.Name,object,"Text",replacement)
+                elseif record then
+                    records.Name[object]=nil
+                end
+            end
+        end
+    end
+    local function ownNametag(billboard,character)
+        local adornee=billboard.Adornee
+        return adornee and character and(adornee==character or adornee:IsDescendantOf(character))
+    end
+    local function levelStep(level,name)
+        local text="Level "..level
+        local hud=child(gui:FindFirstChild("Stats"),"YYRight","Offset","Level","Stats","Level")
+        if hud then
+            put(records.Level,hud,"Text",text)
+            local panel=hud.Parent and hud.Parent.Parent
+            if panel then put(records.Level,panel,"Visible",true)end
+        end
+        local profile=child(gui:FindFirstChild("Profile"),"YYCenter","Offset","Profile","Content")
+        if profile and ownProfile(profile,name)then
+            local career=child(profile,"Right","ScrollingFrame","Scale","CareerFacts","Level")
+            if career then put(records.Level,career,"Text",'Level <font transparency="0"><b>'..level..'</b></font>')end
+        end
+        local nametags=gui:FindFirstChild("Nametags")
+        local character=player.Character
+        local found=false
+        if nametags and character then
+            for _,billboard in ipairs(nametags:GetChildren())do
+                if billboard:IsA("BillboardGui")and ownNametag(billboard,character)then
+                    found=true
+                    local scale=billboard:FindFirstChild("Scale")
+                    local display=scale and scale:FindFirstChild("DisplayName")
+                    if display then
+                        local label=scale:FindFirstChild("AxisLevel")
+                        if not label then
+                            label=display:Clone()
+                            label.Name="AxisLevel"
+                            label.AnchorPoint=Vector2.new(.5,0)
+                            label.Position=UDim2.fromScale(.5,.76)
+                            label.Size=UDim2.fromScale(.9,.2)
+                            label.BackgroundTransparency=1
+                            label.TextScaled=true
+                            label.Parent=scale
+                            levelLabels[label]=true
+                        end
+                        label.Text=text
+                    end
+                end
+            end
+        end
+        if found then
+            if fallbackTag then fallbackTag:Destroy()fallbackTag=nil end
+        elseif character and nametagTemplate then
+            local root=character:FindFirstChild("HumanoidRootPart")
+            if root then
+                if not fallbackTag or not fallbackTag.Parent then
+                    fallbackTag=nametagTemplate:Clone()
+                    fallbackTag.Name="AxisLevelNametag"
+                    local scale=fallbackTag:FindFirstChild("Scale")
+                    local display=scale and scale:FindFirstChild("DisplayName")
+                    if scale and display then
+                        for _,object in ipairs(scale:GetChildren())do
+                            if object~=display and object:IsA("GuiObject")then object.Visible=false end
+                        end
+                    end
+                    fallbackTag.Parent=gui
+                end
+                fallbackTag.Adornee=root
+                local display=child(fallbackTag,"Scale","DisplayName")
+                if display then display.Text=text end
+            end
+        end
+    end
+    local function applyFlame(flame,value)
+        if not flame then return end
+        local number=flame:FindFirstChild("Number")
+        local stroke=number and number:FindFirstChildOfClass("UIStroke")
+        if not number or not stroke then return end
+        local tier=streakSettings.GetFlameTier(value)
+        put(records.Streak,flame,"Image",tier.Image)
+        put(records.Streak,number,"Text",tostring(value))
+        put(records.Streak,stroke,"Color",tier.CoreColor)
+        put(records.Streak,flame,"Visible",value>=streakSettings.ShownFrom)
+    end
+    local function streakStep(value,name)
+        local attribute=streakSettings.Ranked.AttributeName
+        local current=player:GetAttribute(attribute)
+        if not streakCaptured then
+            originalStreak=current
+            streakCaptured=true
+        elseif current~=appliedStreak then
+            originalStreak=current
+        end
+        if current~=value then player:SetAttribute(attribute,value)end
+        appliedStreak=value
+        local profile=child(gui:FindFirstChild("Profile"),"YYCenter","Offset","Profile","Content")
+        if profile and ownProfile(profile,name)then
+            local row=child(profile,"Right","ScrollingFrame","Scale","RankedHead","Row","Streak")
+            if row then
+                put(records.Streak,row,"Visible",value>=streakSettings.ShownFrom)
+                for _,item in ipairs({"CurrentLabel","Current","Rule"})do
+                    local object=row:FindFirstChild(item)
+                    if object then put(records.Streak,object,"Visible",value>=streakSettings.ShownFrom)end
+                end
+                applyFlame(child(row,"Current","Flame"),value)
+                applyFlame(child(row,"Best","Flame"),value)
+            end
+        end
+        local progress=child(gui:FindFirstChild("RankedProgress"),"YYCenter","Offset","Card","Rank","Flame")
+        if progress then applyFlame(progress,value)end
+    end
+    local function leaderboardStep(name,level,streak)
+        for _,screen in ipairs(gui:GetChildren())do
+            if screen.Name:sub(1,11)=="Leaderboard"and screen.Enabled then
+                local frame=screen:FindFirstChild("Frame")
+                local rows={}
+                local you=frame and frame:FindFirstChild("You")
+                if you then rows[1]=you end
+                local scale=child(frame,"List","ScrollingFrame","Scale")
+                if scale then
+                    for _,row in ipairs(scale:GetChildren())do
+                        if row:FindFirstChild("User")and row:FindFirstChild("Score")then rows[#rows+1]=row end
+                    end
+                end
+                for _,row in ipairs(rows)do
+                    local username=child(row,"User","Username")
+                    if row==you or username and(username.Text=="@"..player.Name or username.Text=="@"..name)then
+                        if level then
+                            local label=child(row,"Score","Level")
+                            if label and label.Text:sub(1,6)=="Level "then
+                                put(records.Level,label,"Text","Level "..level)
+                            end
+                        end
+                        if streak and screen.Name=="LeaderboardStreak"then
+                            local amount=child(row,"Score","Amount")
+                            if amount then put(records.Streak,amount,"Text",tostring(streak))end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    function controller.Step()
+        local name=tostring(config.SpoofName or ""):gsub("[<>%c]",""):sub(1,32)
+        local level=config.LevelSpoofer and math.clamp(math.floor(tonumber(config.SpoofLevel)or 1),1,9999)or nil
+        local streak=config.WinStreakSpoofer and math.clamp(math.floor(tonumber(config.SpoofWinStreak)or 0),0,9999)or nil
+        syncOwnTag(config.NameSpoofer and name~=""or level~=nil or streak~=nil)
+        if config.NameSpoofer and name~=""and os.clock()>=nextNameScan then
+            nameStep(name)
+            nextNameScan=os.clock()+.5
+        end
+        if level then levelStep(level,name)end
+        if streak then streakStep(streak,name)end
+        if level or streak then leaderboardStep(name,level,streak)end
+    end
+    function controller.ConfigChanged(key)
+        if key=="NameSpoofer"or key=="SpoofName"then nextNameScan=0 end
+        if(key=="NameSpoofer"or key=="SpoofName")and(not config.NameSpoofer or config.SpoofName=="")then
+            restore(records.Name)
+        end
+        if key=="LevelSpoofer"and not config.LevelSpoofer then
+            restore(records.Level)
+            clearLevelLabels()
+        end
+        if key=="WinStreakSpoofer"and not config.WinStreakSpoofer then
+            restore(records.Streak)
+            if streakCaptured and player:GetAttribute(streakSettings.Ranked.AttributeName)==appliedStreak then
+                player:SetAttribute(streakSettings.Ranked.AttributeName,originalStreak)
+            end
+            originalStreak=nil appliedStreak=nil streakCaptured=nil
+        end
+        if key=="NameSpoofer"or key=="SpoofName"or key=="LevelSpoofer"or key=="SpoofLevel"
+            or key=="WinStreakSpoofer"or key=="SpoofWinStreak"then controller.Step()end
+    end
+    function controller.Cleanup()
+        restore(records.Name)
+        restore(records.Level)
+        restore(records.Streak)
+        clearLevelLabels()
+        if streakCaptured and player:GetAttribute(streakSettings.Ranked.AttributeName)==appliedStreak then
+            player:SetAttribute(streakSettings.Ranked.AttributeName,originalStreak)
+        end
+        syncOwnTag(false)
+    end
+    return controller
+end
+]=],
     UI=[=[
 return function(context)
     local config=context.Config
@@ -1546,6 +1883,11 @@ return function(context)
     end
     local function dropdown(section,key,name,items)
         local control=section:Dropdown({Name=name,Flag="IS_"..key,Default=config[key],Items=items,Callback=function(value)context.Set(key,value)end})
+        controls[key]=control
+    end
+    local function textbox(section,key,name,numeric)
+        local control=section:Textbox({Name=name,Flag="IS_"..key,Default=tostring(config[key]),Placeholder=name,Numeric=numeric,Finished=true,
+            Callback=function(value)context.Set(key,value)end})
         controls[key]=control
     end
     local function multi(section,key,name,items)
@@ -1711,6 +2053,16 @@ return function(context)
     local effects=visuals:Section({Name="Goal effect",Side=2})
     toggle(effects,"GoalEffectChanger","Goal effect changer")
     dropdown(effects,"GoalEffect","Goal effect",cosmeticNames("Goal Effects"))
+    local jersey=visuals:Section({Name="Jersey",Side=2})
+    toggle(jersey,"JerseyChanger","Jersey changer")
+    dropdown(jersey,"JerseySkin","Jersey",cosmeticNames("Jerseys"))
+    local identity=visuals:Section({Name="Identity",Side=2})
+    toggle(identity,"NameSpoofer","Name spoofer")
+    textbox(identity,"SpoofName","Name",false)
+    toggle(identity,"WinStreakSpoofer","Win streak spoofer")
+    textbox(identity,"SpoofWinStreak","Win streak",true)
+    toggle(identity,"LevelSpoofer","Level spoofer")
+    textbox(identity,"SpoofLevel","Level",true)
     local world=visuals:Section({Name="World items",Side=1})
     toggle(world,"ItemBoxESP","Item boxes","ItemBoxColor")
     toggle(world,"WorldItemESP","World items","ItemColor")
@@ -1838,6 +2190,31 @@ return function(context)
             local count=0 for key,entry in pairs(buttons)do if enabled[key]and assignments[config["MobileSlot"..entry.Slot]]then count+=1 end end
             local viewport=workspace.CurrentCamera.ViewportSize
             local w,h,x,y,bw,bh=field_rules.Dock(viewport.X,viewport.Y,config.MobileActionScale,config.MobileActionX,config.MobileActionY,math.max(1,count))
+            local mobile=context.Modules.Mobile
+            if mobile and mobile.GetControlRects then
+                local ok,rects=pcall(mobile.GetControlRects)
+                if ok and type(rects)=="table"then
+                    local function clear(px,py)
+                        for _,rect in ipairs(rects)do
+                            if rect.Min and rect.Max and px<rect.Max.X+8 and px+w>rect.Min.X-8
+                                and py<rect.Max.Y+8 and py+h>rect.Min.Y-8 then return false end
+                        end
+                        return true
+                    end
+                    if not clear(x,y)then
+                        local bestX,bestY,bestDistance
+                        local maxX,maxY=math.max(0,viewport.X-w),math.max(0,viewport.Y-h)
+                        for ix=0,4 do for iy=0,4 do
+                            local px,py=math.floor(maxX*ix/4),math.floor(maxY*iy/4)
+                            local distance=(px-x)^2+(py-y)^2
+                            if clear(px,py)and(not bestDistance or distance<bestDistance)then
+                                bestX,bestY,bestDistance=px,py,distance
+                            end
+                        end end
+                        if bestX then x,y=bestX,bestY end
+                    end
+                end
+            end
             dock.Visible=config.MobileActions and count>0 dock.AnchorPoint=Vector2.zero dock.Position=UDim2.fromOffset(x,y)dock.Size=UDim2.fromOffset(w,h)
             for key,entry in pairs(buttons)do
                 local label=config["MobileSlot"..entry.Slot]
@@ -2110,6 +2487,7 @@ local spinShot
 local flickTech
 local extensions
 local appearance
+local identity
 local player_visuals
 local ui_controls = {}
 
@@ -2160,6 +2538,9 @@ local config = {
     AutoPlay = false, IgnoreCorrections = false, HazardShield = false, HazardMode = "Walk Over",
     HazardESP = false, HazardColor = Color3.fromRGB(255,85,85),
     BallChanger = false, BallSkin = "Default", GoalEffectChanger = false, GoalEffect = "Default",
+    JerseyChanger = false, JerseySkin = "Default",
+    NameSpoofer = false, SpoofName = "", WinStreakSpoofer = false, SpoofWinStreak = 25,
+    LevelSpoofer = false, SpoofLevel = 100,
     TackleWarning = false, WarningColor = Color3.fromRGB(255,120,70),
     FlightPath = false, FlightPathText = true, FlightPathSeconds = 3, LandingMarker = false,
     ShotPreview = false, BallESP = false, PlayerESP = false,
@@ -2232,6 +2613,10 @@ local modules = {
     Practice = module("Client.Gameplay.PracticeSession"),
     PracticeBoundary = module("Modules.Gameplay.PracticeBoundaryWorld"),
     Actors = module("Modules.Characters.Actors"),
+    Jerseys = module("Modules.Characters.Jerseys"),
+    WinStreakSettings = module("Modules.Progression.WinStreakSettings"),
+    PlayerSettings = module("Modules.PlayerSettings"),
+    NametagTemplate = storage.Client.Gameplay.Nametags:FindFirstChild("Nametag"),
     Controls = module("Modules.Gameplay.Controls"),
     Keybinds = module("Modules.Gameplay.Keybinds"),
     ShotAssist = module("Modules.Actions.ShotAimAssist"),
@@ -2821,17 +3206,21 @@ local function tackle_intercept(root,enemy,automatic)
         end
     end
     local best,bestTime
-    for _,lead in {first,(first+last)*.5,last}do
+    local fast=velocity.Magnitude>25
+    local samples=fast and 12 or 8
+    local leads=fast and {first,first+(last-first)*.25,(first+last)*.5,first+(last-first)*.75,last}
+        or {first,(first+last)*.5,last}
+    for _,lead in leads do
         local direction=flat(position+velocity*lead-root.Position)
         if direction then
             local frame={CFrame=CFrame.lookAt(root.Position,root.Position+direction)}
             local previous=position+velocity*first-direction*slide.GetTravel(first,local_player.Character)
-            for i=1,8 do
-                local t=first+(last-first)*i/8
+            for i=1,samples do
+                local t=first+(last-first)*i/samples
                 local point=position+velocity*t-direction*slide.GetTravel(t,local_player.Character)
                 local alpha=modules.Hitboxes.GetSegmentEnterAlpha(frame,modules.Hitboxes.SlideTackle,previous,point)
                 if alpha then
-                    local time=t-(last-first)/8*(1-alpha)
+                    local time=t-(last-first)/samples*(1-alpha)
                     if not bestTime or time<bestTime then best,bestTime=direction,time end
                     break
                 end
@@ -3588,7 +3977,8 @@ local function choose_shot(target,goal)
     state.TargetGoal=goal
     local best,best_miss=target,-math.huge
     local started=os.clock()
-    for index=1,math.min(#candidates,mobile_device and 3 or 6)do
+    for index=1,#candidates do
+        if index>(mobile_device and 3 or 6)and best_miss>-math.huge then break end
         if os.clock()-started>(mobile_device and .005 or .012)then break end
         local candidate=candidates[index].Target
         state.ShotProbeTarget=candidate
@@ -5277,8 +5667,74 @@ local function magnet_step()
     state.MoveDirection=state.MagnetDirection
 end
 
+local function restore_jersey()
+    local character,applied,original=state.JerseyCharacter,state.JerseyApplied,state.JerseyOriginal
+    if character and applied and applied.Parent==character then
+        local humanoid=character:FindFirstChildOfClass("Humanoid")
+        if humanoid then
+            applied:Destroy()
+            if original then
+                local ok=pcall(humanoid.AddAccessory,humanoid,original)
+                if ok then original=nil end
+            end
+        end
+    end
+    if original then original:Destroy()end
+    state.JerseyCharacter=nil state.JerseyApplied=nil state.JerseyOriginal=nil state.JerseyName=nil
+end
+
+local function jersey_step()
+    if not config.JerseyChanger or config.JerseySkin=="Default"then
+        if state.JerseyCharacter then restore_jersey()end
+        return
+    end
+    local character=local_player.Character
+    if character~=state.JerseyCharacter and state.JerseyCharacter then restore_jersey()end
+    if not character then return end
+    local humanoid=character:FindFirstChildOfClass("Humanoid")
+    local current=character:FindFirstChild("TeamJersey")
+    if not humanoid or not current then return end
+    if current==state.JerseyApplied and state.JerseyName==config.JerseySkin then return end
+    if state.JerseyCharacter then restore_jersey()end
+    current=character:FindFirstChild("TeamJersey")
+    if not current then return end
+    local original=current:Clone()
+    local handle=modules.Jerseys.GetGarment(config.JerseySkin):Clone()
+    handle.Name="Handle" handle.Anchored=false handle.CanCollide=false
+    handle.CanQuery=false handle.CanTouch=false handle.Massless=true
+    local wrap=handle:FindFirstChildOfClass("WrapLayer")
+    if wrap then wrap.Order=10 end
+    local oldHandle=current:FindFirstChild("Handle")
+    if oldHandle then
+        local color=oldHandle.Color
+        modules.Jerseys.Paint(handle,color)
+        for _,child in ipairs(handle:GetChildren())do
+            if child.Name=="BackNumber"or child.Name=="Serial"then child:Destroy()end
+        end
+        for _,child in ipairs(oldHandle:GetChildren())do
+            if child.Name=="BackNumber"or child.Name=="Serial"then child:Clone().Parent=handle end
+        end
+    end
+    local accessory=Instance.new("Accessory")
+    accessory.Name="TeamJersey" accessory.AccessoryType=Enum.AccessoryType.Shirt
+    accessory:SetAttribute("JerseyTeamColor",current:GetAttribute("JerseyTeamColor"))
+    handle.Parent=accessory
+    current:Destroy()
+    local ok=pcall(humanoid.AddAccessory,humanoid,accessory)
+    if not ok then
+        accessory:Destroy()
+        pcall(humanoid.AddAccessory,humanoid,original)
+        return
+    end
+    state.JerseyCharacter=character state.JerseyApplied=accessory
+    state.JerseyOriginal=original state.JerseyName=config.JerseySkin
+end
+
 local function automation_step()
     state.MoveDirection = nil
+    if ready("jersey",.3)then guarded("jersey",jersey_step)end
+    if identity and(config.NameSpoofer or config.LevelSpoofer or config.WinStreakSpoofer)
+        and ready("identity",.25)then guarded("identity",identity.Step)end
     if ready("ball skin",.25) then
         local owned=config.BallChanger and config.BallSkin~="Default" and owns_ball()
         if owned then
@@ -5577,12 +6033,14 @@ local function unload()
     if flickTech then flickTech.Cleanup()end
     if extensions then extensions.Cleanup()end
     if appearance then appearance.Cleanup()end
+    if identity then pcall(identity.Cleanup)end
     state.Alive = false
     if state.MouseUnlockCleanup then state.MouseUnlockCleanup()state.MouseUnlockCleanup=nil end
     if state.TackleSteerCleanup then state.TackleSteerCleanup()state.TackleSteerCleanup=nil end
     if state.MobileGui then state.MobileGui:Destroy()state.MobileGui=nil end
     if library and library.FlushAutosave then pcall(function()library:FlushAutosave()end)end
     if state.SkinBallId then pcall(modules.Renderer.SetSkin,state.SkinBallId,state.OriginalBallSkin)end
+    pcall(restore_jersey)
     pcall(modules.Movement.ClearMultiplier,"AxisSoccerSpeed")
     set_correction_block(false)
     tackle_constants.Distance=original_tackle_distance
@@ -5613,7 +6071,13 @@ local function unload()
 end
 
 local function set_config(key,value)
+    if key=="SpoofLevel"or key=="SpoofWinStreak"then
+        value=math.clamp(math.floor(tonumber(value)or config[key]),key=="SpoofLevel"and 1 or 0,9999)
+    end
     config[key]=value
+    if identity and(key=="NameSpoofer"or key=="SpoofName"or key=="LevelSpoofer"or key=="SpoofLevel"
+        or key=="WinStreakSpoofer"or key=="SpoofWinStreak")then guarded("identity",identity.ConfigChanged,key)end
+    if key=="JerseyChanger"and not value or key=="JerseySkin"then pcall(restore_jersey)end
     if(key=="SpinShot"and not value)or key=="SpinShotTurn"then if spinShot then spinShot.Clear()end end
     if key=="FlickTech"and not value and flickTech then flickTech.Cleanup()end
     if extensions then extensions.ConfigChanged(key,value)end
@@ -5707,7 +6171,7 @@ local function build_ui()
             return false
         end})
     state.PrivateEditor=privateEditors
-    local ui=assert(loadstring(Sources.UI))()({Config=config,State=state,Set=set_config,Unload=unload,Connect=connect,FastUI=Sources.FastUI,FieldRules=Sources.FieldRules,BuildPrivate=function(lib,win)privateEditors.BuildUI(lib,win)end,
+    local ui=assert(loadstring(Sources.UI))()({Config=config,State=state,Set=set_config,Unload=unload,Connect=connect,FastUI=Sources.FastUI,FieldRules=Sources.FieldRules,Modules=modules,BuildPrivate=function(lib,win)privateEditors.BuildUI(lib,win)end,
         TriggerFlickTech=function()if flickTech then guarded("flick tech",flickTech.Begin)end end,
         CancelShot=function()
             lateCancel.Clear(false)
@@ -5737,6 +6201,7 @@ local ok, err = xpcall(function()
     config.CustomModel=false
     if ui_controls.CustomModel then ui_controls.CustomModel:Set(false)end
     appearance=assert(loadstring(Sources.Appearance))()({Config=config,State=state,Connect=connect})
+    identity=assert(loadstring(Sources.Identity))()({Config=config,Player=local_player,Modules=modules})
     timing=assert(loadstring(Sources.Latency))()({Config=config,State=state,Modules=modules,Player=local_player})
     feintStyles=assert(loadstring(Sources.FeintStyles))()({Config=config,State=state,Random=feint_random,Player=local_player,
         Root=local_root,Goal=function()return goal_for(false)end,Mouth=get_mouth,SafeTarget=safe_shot_target,
