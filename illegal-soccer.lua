@@ -2922,6 +2922,8 @@ local function shot_curve(target,charge)
     local distance=Vector3.new(delta.X,0,delta.Z).Magnitude
     if not direction or distance<10 then return 0 end
     charge=charge or modules.Shoot.GetChargeSecondsFromAlpha(1,character)
+    local scaled=modules.Shoot.GetPowerScaledCurve(1,charge,character)
+    if not scaled or math.abs(scaled)<=1e-6 then return 0 end
     local power=modules.KickPowerups.GetMultiplier(character)
     local clock=os.clock()
     local cached=state.AdaptiveCurve
@@ -2943,14 +2945,6 @@ local function shot_curve(target,charge)
     flight=math.clamp(flight,.08,2.8)
     local across=Vector3.yAxis:Cross(direction)
     local goalSide=(target-mouth.PlanePosition):Dot(across)
-    local sign=goalSide<0 and 1 or -1
-    if math.abs(goalSide)<.5 then
-        local yaw=flat(root.CFrame.LookVector)
-        sign=yaw and yaw:Dot(across)>0 and -1 or 1
-    end
-    if config.CurveSide=="Left"then sign=1 elseif config.CurveSide=="Right"then sign=-1 end
-    local incidence=1-math.abs(direction:Dot(mouth.Forward))
-    local desired=distance*(.018+.045*incidence)+math.min(math.abs(goalSide)*.09,1.8)
     local nearestKeeper,keeperDistance
     for _,actor in ipairs(state.Actors)do
         if actor.Keeper and actor.Root.Parent and not actor.Friendly then
@@ -2958,6 +2952,19 @@ local function shot_curve(target,charge)
             if not keeperDistance or gap<keeperDistance then nearestKeeper,keeperDistance=actor,gap end
         end
     end
+    local sign=goalSide<0 and 1 or -1
+    if nearestKeeper and keeperDistance<60 then
+        local keeperSide=(target-nearestKeeper.Root.Position):Dot(across)
+        if math.abs(keeperSide)>1 then
+            sign=keeperSide>0 and -1 or 1
+        end
+    elseif math.abs(goalSide)<.5 then
+        local yaw=flat(root.CFrame.LookVector)
+        sign=yaw and yaw:Dot(across)>0 and -1 or 1
+    end
+    if config.CurveSide=="Left"then sign=1 elseif config.CurveSide=="Right"then sign=-1 end
+    local incidence=1-math.abs(direction:Dot(mouth.Forward))
+    local desired=distance*(.018+.045*incidence)+math.min(math.abs(goalSide)*.09,1.8)
     if nearestKeeper and keeperDistance<60 then
             local velocity=nearestKeeper.Root.AssemblyLinearVelocity
             local moving=velocity:Dot(across)
@@ -2966,7 +2973,6 @@ local function shot_curve(target,charge)
     end
     desired=math.clamp(desired,.15,math.max(.3,math.min(6,mouth.HalfWidth*.38)))
     desired*=field_rules.CurveScale(distance)
-    local scaled=modules.Shoot.GetPowerScaledCurve(1,charge,character)
     local baseSpin=modules.KickCore.GetSideSpin(character,movement,0)or 0
     local fullSpin=(modules.KickCore.GetSideSpin(character,movement,scaled)or 0)-baseSpin
     local velocity=direction*speed+Vector3.new(0,math.abs(tuning.Gravity.Y)*flight*.5,0)
@@ -3207,7 +3213,8 @@ local function pivot_solve_once(target,charge,initial_aim,goal,mouth,requested)
             local seed_flat=Vector3.new(seed.X,0,seed.Z)
             if seed_flat.Magnitude>1e-4 then tangent=math.clamp(seed.Y/seed_flat.Magnitude,0,maximum_tangent) end
         end
-        local yaw=0
+        local distFlat=Vector3.new(wanted.X-origin.X,0,wanted.Z-origin.Z).Magnitude
+        local yaw=desired~=0 and distFlat>1 and -math.sign(desired)*math.clamp(math.atan2(math.abs(desired)*4.5,distFlat),0,.35)or 0
         local function cast(at_yaw,at_tangent)
             local direction=CFrame.fromAxisAngle(Vector3.yAxis,at_yaw):VectorToWorldSpace(base)
             local aim=ray_for(direction,at_tangent)
@@ -3239,8 +3246,8 @@ local function pivot_solve_once(target,charge,initial_aim,goal,mouth,requested)
             end
             last_error=error.Magnitude
             if error.Magnitude<=.25 then
-                local inside=math.abs((crossing-plane):Dot(mouth.Lateral))<=mouth.HalfWidth-radius
-                    and crossing.Y>=mouth.BottomY+radius and crossing.Y<=mouth.TopY-radius
+                local inside=math.abs((crossing-plane):Dot(mouth.Lateral))<=mouth.HalfWidth-radius-.35
+                    and crossing.Y>=mouth.BottomY+radius+.25 and crossing.Y<=mouth.TopY-radius-.35
                 if inside and pivot_entry(origin,velocity,spin,goal,boundary) then
                     return aim,velocity,origin,direction,candidate_curve
                 end
@@ -3281,7 +3288,7 @@ end
 
 local function pivot_solve(target,charge,initial_aim,goal,mouth)
     local requested=shot_curve(target,charge) or 0
-    local signs=requested~=0 and {requested,requested*.65,requested*.3,0}or {0}
+    local signs=requested~=0 and {requested,0}or {0}
     for _,curve in ipairs(signs)do
         local ok,aim,velocity,origin,direction,applied=pcall(pivot_solve_once,target,charge,initial_aim,goal,mouth,curve)
         if ok and aim then return aim,velocity,origin,direction,applied end
