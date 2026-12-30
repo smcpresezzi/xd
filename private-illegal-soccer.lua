@@ -4143,9 +4143,10 @@ local function aim_payload(original)
         if config.KeeperClearAimbot and modules.Keeper.IsForcedClearActive()then
             local teammate=best_teammate()
             if teammate then
-                local target=teammate.Root.Position+teammate.Root.AssemblyLinearVelocity*.2
                 local result=table.clone(original or {})
                 local origin=result.Origin or workspace.CurrentCamera.CFrame.Position
+                local lead=math.clamp((teammate.Root.Position-origin).Magnitude/95,.12,.55)
+                local target=teammate.Root.Position+teammate.Root.AssemblyLinearVelocity*lead
                 if(target-origin).Magnitude>.01 then
                     result.Origin=origin result.Direction=(target-origin).Unit
                     result.CameraCFrame=CFrame.lookAt(origin,target)
@@ -4906,8 +4907,8 @@ local function update_hazards()
     if folder and (config.HazardShield or config.HazardESP) then
         for _,item in ipairs(folder:GetChildren())do
             local id=item:GetAttribute("PlacedItemId")
-            if id=="landmines" or id=="oilspill" or id=="oil_spill" then
-                local part=item:FindFirstChild("Center") or item.PrimaryPart
+            if id=="landmines" or id=="oilspill" or id=="oil_spill" or id=="barricades" then
+                local part=item:FindFirstChild("Center") or item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart")
                 if part and part:IsA("BasePart") then
                     active[item]=true
                     local entry=hazard_objects[item]
@@ -4925,7 +4926,7 @@ local function update_hazards()
                         or Vector3.new(math.max(size.X,5),4,math.max(size.Z,5))
                     entry.Shield.CFrame=part.CFrame*CFrame.new(0,
                         config.HazardMode=="Walk Over" and 2 or 1.5,0)
-                    entry.Shield.CanCollide=config.HazardShield
+                    entry.Shield.CanCollide=config.HazardShield and id~="barricades"
                     entry.Highlight.Enabled=config.HazardESP
                     entry.Highlight.FillColor=config.HazardColor
                     entry.Highlight.OutlineColor=config.HazardColor
@@ -5217,23 +5218,21 @@ local function update_prediction()
             local mouth=get_mouth(goal)
             local root=local_root()
             if mouth and root and current.Velocity:Dot(mouth.Forward)<-.1 then
-                local lateral=Vector3.new(-mouth.Forward.Z,0,mouth.Forward.X)
-                local depth=math.clamp((root.Position-mouth.PlanePosition):Dot(mouth.Forward),1,8)
-                local plane=mouth.PlanePosition+mouth.Forward*depth
-                local center=Vector3.new(plane.X,(mouth.BottomY+mouth.TopY)*.5,plane.Z)
-                local box={CFrame=CFrame.lookAt(center,center+mouth.Forward),Size=Vector3.new(mouth.HalfWidth*2+1,mouth.TopY-mouth.BottomY+6,.8)}
-                local position,time=modules.Physics.GetFirstBoxEntry(current,boundary,box,now,3.5,false)
-                if not position or not time then
-                    local goalCenter=Vector3.new(mouth.PlanePosition.X,(mouth.BottomY+mouth.TopY)*.5,mouth.PlanePosition.Z)
-                    local goalBox={CFrame=CFrame.lookAt(goalCenter,goalCenter+mouth.Forward),Size=Vector3.new(mouth.HalfWidth*2+1,mouth.TopY-mouth.BottomY+6,1.2)}
-                    position,time=modules.Physics.GetFirstBoxEntry(current,boundary,goalBox,now,3.5,false)
-                    if position and time then box=goalBox end
-                end
-                if position and time then
+                local goalPos,goalTime=modules.Physics.GetFirstBoxEntry(current,boundary,goal,now,3.5,false)
+                if goalPos and goalTime then
+                    local lateral=Vector3.new(-mouth.Forward.Z,0,mouth.Forward.X)
+                    local depth=math.clamp((root.Position-mouth.PlanePosition):Dot(mouth.Forward),1,8)
+                    local plane=mouth.PlanePosition+mouth.Forward*depth
+                    local center=Vector3.new(plane.X,(mouth.BottomY+mouth.TopY)*.5,plane.Z)
+                    local box={CFrame=CFrame.lookAt(center,center+mouth.Forward),Size=Vector3.new(mouth.HalfWidth*2,mouth.TopY-mouth.BottomY,.8)}
+                    local position,time=modules.Physics.GetFirstBoxEntry(current,boundary,box,now,3.5,false)
+                    if not position or not time or time>goalTime then
+                        position,time,box=goalPos,goalTime,goal
+                    end
                     local lat=math.clamp((position-mouth.PlanePosition):Dot(lateral),-(mouth.HalfWidth-.35),mouth.HalfWidth-.35)
                     local fwd=(position-mouth.PlanePosition):Dot(mouth.Forward)
                     local clamped=mouth.PlanePosition+lateral*lat+mouth.Forward*math.max(0,fwd)
-                    clamped=Vector3.new(clamped.X,position.Y,clamped.Z)
+                    clamped=Vector3.new(clamped.X,math.clamp(position.Y,mouth.BottomY,mouth.TopY),clamped.Z)
                     state.Crossing={Position=clamped,Time=time,Box=box,CalculatedAt=os.clock()}
                 end
             end
@@ -5317,10 +5316,16 @@ silent_keeper_dive=function(original,...)
     if retreat<0 then offset=offset-outward*retreat end
     local direction=flat(offset)or outward
     if not direction then return original(...)end
+    local assistInfo
+    if not carrier and current and boundary and modules.DiveAssist and type(modules.DiveAssist.GetAssist)=="function"then
+        local ok_a,info=pcall(modules.DiveAssist.GetAssist,current,boundary,root,direction,now)
+        if ok_a and type(info)=="table"then assistInfo=info end
+    end
     local priorDirection,priorThread=state.DiveDirection,state.AutomaticDiveThread
     local priorTarget,priorAssist=state.DiveTargetDistance,state.DiveAssistOverride
     state.DiveDirection=direction state.AutomaticDiveThread=coroutine.running()
     state.DiveTargetDistance=Vector3.new(offset.X,0,offset.Z).Magnitude
+    state.DiveAssistOverride=assistInfo
     local result=table.pack(pcall(original,...))
     state.DiveDirection=priorDirection state.AutomaticDiveThread=priorThread state.DiveTargetDistance=priorTarget state.DiveAssistOverride=priorAssist state.DiveChoice=nil
     if not result[1]then error(result[2],0)end
@@ -5707,15 +5712,12 @@ local function keeper_step()
         local lat=math.abs((current.Position-mouth.PlanePosition):Dot(mouth.Lateral))
         local distToKeeper=(current.Position-root.Position).Magnitude
         local towardGoal=current.Velocity:Dot(mouth.Forward)<-.1
-        if (towardGoal and fwd>-1 and fwd<=reach+10 and lat<=mouth.HalfWidth+4) or (distToKeeper<=reach+4 and current.Velocity.Magnitude>8 and fwd>-1 and fwd<=24)then
-            local goalCenter=Vector3.new(mouth.PlanePosition.X,(mouth.BottomY+mouth.TopY)*.5,mouth.PlanePosition.Z)
-            local goalBox={CFrame=CFrame.lookAt(goalCenter,goalCenter+mouth.Forward),Size=Vector3.new(mouth.HalfWidth*2+2,mouth.TopY-mouth.BottomY+6,1.5)}
-            local pos,tm=modules.Physics.GetFirstBoxEntry(current,boundary,goalBox,now,1.5,false)
-            if not pos or not tm then
-                pos=current.Position+current.Velocity*math.clamp(distToKeeper/math.max(current.Velocity.Magnitude,1),0,.12)
-                tm=now+math.clamp(distToKeeper/math.max(current.Velocity.Magnitude,1),.02,.12)
+        local inMouthY=current.Position.Y>=mouth.BottomY-.5 and current.Position.Y<=mouth.TopY+.5
+        if towardGoal and fwd>-1 and fwd<=reach+10 and lat<=mouth.HalfWidth+1 and inMouthY then
+            local pos,tm=modules.Physics.GetFirstBoxEntry(current,boundary,goal,now,1.5,false)
+            if pos and tm then
+                crossing={Position=pos,Time=tm,Box=goal,CalculatedAt=os.clock()}
             end
-            crossing={Position=pos,Time=tm,Box=goalBox,CalculatedAt=os.clock()}
         end
     end
     if not crossing then return keeper_position_step(root,goal,mouth,nil)end
