@@ -6045,7 +6045,63 @@ local function automation_step()
         state.HadBall=has_ball
         state.PossessionSince=has_ball and os.clock()or nil
     end
-    if config.AutoSprint and not is_goalkeeper() and not modules.Sprint.IsSprintButtonToggled() then
+    if config.InfiniteStamina then
+        local now=os.clock()
+        local dt=state.LastStaminaAt and math.clamp(now-state.LastStaminaAt,0,.25)or 0
+        state.LastStaminaAt=now
+        local stamina=state.ServerStamina or 1
+        local character=local_player.Character
+        local root=local_root()
+        local moving=root and root.AssemblyLinearVelocity.Magnitude>2
+        local sprinting=character and character:GetAttribute("SprintIsSprinting")==true
+            or (moving and (modules.Sprint.IsSprintButtonToggled()or modules.Sprint.IsKeyHeld()))
+        if config.IgnoreCorrections then
+            state.StaminaRecoverUntil=nil
+            modules.Sprint.SetUnlimitedStamina("AxisSoccer",true)
+        else
+            if state.StaminaRecoverUntil then
+                state.SprintIdleSince=state.SprintIdleSince or now
+                if now-state.SprintIdleSince>=.52 then
+                    stamina=math.min(1,stamina+dt/3.5)
+                end
+                if now>=state.StaminaRecoverUntil and stamina>=.35 then
+                    state.StaminaRecoverUntil=nil
+                    state.SprintIdleSince=nil
+                    modules.Sprint.SetUnlimitedStamina("AxisSoccer",true)
+                else
+                    modules.Sprint.SetUnlimitedStamina("AxisSoccer",false)
+                    if modules.Sprint.IsSprintButtonToggled()then
+                        modules.Sprint.ToggleSprintButton()
+                        state.OwnedSprintToggle=false
+                    end
+                end
+            elseif sprinting and moving then
+                state.SprintIdleSince=nil
+                stamina=math.max(0,stamina-dt/11)
+                if stamina<=.14 then
+                    state.StaminaRecoverUntil=now+1.25
+                    state.SprintIdleSince=now
+                    modules.Sprint.SetUnlimitedStamina("AxisSoccer",false)
+                    if modules.Sprint.IsSprintButtonToggled()then
+                        modules.Sprint.ToggleSprintButton()
+                        state.OwnedSprintToggle=false
+                    end
+                else
+                    modules.Sprint.SetUnlimitedStamina("AxisSoccer",true)
+                end
+            else
+                state.SprintIdleSince=state.SprintIdleSince or now
+                if now-state.SprintIdleSince>=.52 then
+                    stamina=math.min(1,stamina+dt/3.5)
+                end
+                modules.Sprint.SetUnlimitedStamina("AxisSoccer",true)
+            end
+        end
+        state.ServerStamina=stamina
+    else
+        state.LastStaminaAt=nil state.SprintIdleSince=nil state.StaminaRecoverUntil=nil state.ServerStamina=1
+    end
+    if config.AutoSprint and not is_goalkeeper() and not state.StaminaRecoverUntil and not modules.Sprint.IsSprintButtonToggled() then
         modules.Sprint.ToggleSprintButton()
         state.OwnedSprintToggle = true
     end
@@ -6363,7 +6419,10 @@ local function set_config(key,value)
         state.FeintHoldUntil=nil state.FeintPrepared=nil
         if feintStyles then feintStyles.Clear()end
     end
-    if key=="InfiniteStamina"then modules.Sprint.SetUnlimitedStamina("AxisSoccer",value)end
+    if key=="InfiniteStamina"then
+        state.LastStaminaAt=nil state.SprintIdleSince=nil state.StaminaRecoverUntil=nil state.ServerStamina=1
+        modules.Sprint.SetUnlimitedStamina("AxisSoccer",value)
+    end
     if key=="IgnoreCorrections"then set_correction_block(value)end
     if key=="AntiRagdoll"and not value then modules.Movement.ClearServerRagdollSuppression("AxisSoccer")end
     if key=="SpeedBoost"and not value then modules.Movement.ClearMultiplier("AxisSoccerSpeed")end
