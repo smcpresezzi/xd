@@ -1978,6 +1978,7 @@ return function(context)
     toggle(keeper,"SilentDiveBoost","Silent dive boost")
     slider(keeper,"SilentDiveBoostMultiplier","Boost strength",1,2,.05)
     toggle(keeper,"KeeperAntiRedirect","Anti redirect")
+    toggle(keeper,"AntiFlyingJump","Anti flying jump")
     toggle(keeper,"KeeperAutoPosition","Auto position")
     slider(keeper,"KeeperArcDepth","Position depth",2,10,.5)
     toggle(keeper,"KeeperAutoTackle","Auto tackle")
@@ -2512,7 +2513,7 @@ local config = {
     SpinShot=false,SpinShotSpeed=1,SpinShotTurn="360\194\176",
     FlickTech=false,FlickTechShotDelay=150,
     AutoKick=false,AutoKickRange=6,CatchBall=false,CatchBallRange=22,CatchBoostSpeed=42,CatchJumpHeight=14,
-    KeeperAntiRedirect=true,
+    KeeperAntiRedirect=true,AntiFlyingJump=true,
     SpeedBoost=false,SpeedMultiplier=1.3,AntiRagdoll=false,MagnetCooldown=.7,ShotMargin=2.5,
     PlayerNames=false,PlayerHealth=false,PlayerDistance=false,PlayerSkeletons=false,SkeletonThickness=1.2,
     PlayerGlow=false,PlayerShader=false,ChamsMaterial="Neon",ChamsTransparency=.25,
@@ -3478,10 +3479,9 @@ end
 local function raw_velocity(character,...)
     local args=table.pack(...)
     if character==local_player.Character then
-        local boundary=args[10]or shot_boundary()
-        if boundary then
-            args[10]=boundary args.n=math.max(args.n,10)
-            if typeof(args[3])=="Vector3"then args[3]=modules.Physics.GetContainedGroundPosition(args[3],modules.Physics.BallRadius,boundary)end
+        local boundary=shot_boundary()
+        if boundary and typeof(args[3])=="Vector3"then
+            args[3]=modules.Physics.GetContainedGroundPosition(args[3],modules.Physics.BallRadius,boundary)
         end
     end
     return raw_velocity_native(character,table.unpack(args,1,args.n))
@@ -3698,7 +3698,7 @@ local function predict_shot_crossing(origin,velocity,charge,goal,applied_curve,r
     return modules.Physics.GetFirstBoxEntry(ball,boundary,goal,now,6,false)
 end
 
-local function solve_shot(target,charge,is_throw,initial_aim,post_retry)
+local function solve_shot(target,charge,is_throw,initial_aim,post_retry,reported)
     local character=local_player.Character
     if not character or not target then return nil end
     local goal = not is_throw and (state.LockedShotGoal or state.VolleyGoal or (state.FlickVolley and state.FlickGoal) or state.TargetGoal or goal_for(false)) or nil
@@ -3708,7 +3708,11 @@ local function solve_shot(target,charge,is_throw,initial_aim,post_retry)
     charge=charge or modules.Shoot.GetChargeSecondsFromAlpha(1,character)
     local now=os.clock()
     local position=modules.CharacterMotion.GetPosition(character)
-    local characterVelocity=modules.CharacterMotion.GetVelocity(character)
+    local characterVelocity=modules.CharacterMotion.GetVelocity(character) or Vector3.zero
+    if typeof(reported)~="Vector3"then
+        local ok_rep,sanitized=pcall(modules.KickCore.SanitizeReportedVelocity,characterVelocity)
+        reported=ok_rep and typeof(sanitized)=="Vector3"and sanitized or Vector3.zero
+    end
     local curve_key=shot_curve(target,charge)
     local cached=state.ShotSolution
     if cached and cached.Goal==goal and cached.Character==character and cached.IsThrow==is_throw and cached.Curve==curve_key and now-cached.At<(mobile_device and .065 or .035)
@@ -3722,7 +3726,7 @@ local function solve_shot(target,charge,is_throw,initial_aim,post_retry)
         if pivot_aim then
             if config.ShotPreview and state.TargetGoal and now-(state.ShotPredictionAt or 0)>.12 then
                 state.ShotPredictionAt=now
-                state.ShotCrossing=predict_shot_crossing(pivot_origin,pivot_velocity,charge,state.TargetGoal,pivot_curve)
+                state.ShotCrossing=predict_shot_crossing(pivot_origin,pivot_velocity,charge,state.TargetGoal,pivot_curve,reported)
             end
             if position then
                 state.ShotSolution={Goal=goal,Character=character,IsThrow=false,Curve=curve_key,AppliedCurve=pivot_curve,At=now,Charge=charge,Target=target,Position=position,
@@ -3737,12 +3741,13 @@ local function solve_shot(target,charge,is_throw,initial_aim,post_retry)
     local horizontal,vertical=modules.KickPowerups.GetVelocityMultipliers(modules.KickPowerups.GetMultiplier(character))
     local direction=flat(target-origin)
     if not direction then return nil end
-    local aim={Origin=origin,Direction=direction,CameraCFrame=CFrame.lookAt(origin,origin+direction),IsAirborne=false}
-    local inherited=modules.KickCore.GetInheritedVelocity(character,nil)
+    local airborne=type(initial_aim)=="table"and initial_aim.IsAirborne==true
+    local aim={Origin=origin,Direction=direction,CameraCFrame=CFrame.lookAt(origin,origin+direction),IsAirborne=airborne}
+    local inherited=modules.KickCore.GetInheritedVelocity(character,reported)
     inherited=direction*inherited:Dot(direction)
     local velocity
     for _=1,4 do
-        local desired=raw_velocity(character,charge,nil,origin,horizontal,vertical,nil,constants,direction,target)
+        local desired=raw_velocity(character,charge,nil,origin,horizontal,vertical,reported,constants,direction,target)
         if not desired or desired.Magnitude<.01 then return nil end
         local unscaled=Vector3.new(desired.X/horizontal,desired.Y/vertical,desired.Z/horizontal)-inherited
         if unscaled.Magnitude<.01 then return nil end
@@ -3756,8 +3761,8 @@ local function solve_shot(target,charge,is_throw,initial_aim,post_retry)
     aim.Origin=origin
     aim.CameraCFrame=CFrame.lookAt(origin,origin+aim.Direction)
     for _=1,4 do
-        velocity=raw_velocity(character,charge,aim,origin,horizontal,vertical,nil,constants,direction,target)
-        local desired=raw_velocity(character,charge,nil,origin,horizontal,vertical,nil,constants,direction,target)
+        velocity=raw_velocity(character,charge,aim,origin,horizontal,vertical,reported,constants,direction,target)
+        local desired=raw_velocity(character,charge,nil,origin,horizontal,vertical,reported,constants,direction,target)
         if not velocity or not desired then return nil end
         local desiredFlat=Vector3.new(desired.X,0,desired.Z)
         local actualFlat=Vector3.new(velocity.X,0,velocity.Z)
@@ -3770,7 +3775,7 @@ local function solve_shot(target,charge,is_throw,initial_aim,post_retry)
         aim.Direction=Vector3.new(math.cos(yaw)*math.cos(pitch),math.sin(pitch),math.sin(yaw)*math.cos(pitch))
         aim.CameraCFrame=CFrame.lookAt(origin,origin+aim.Direction)
     end
-    velocity=raw_velocity(character,charge,aim,origin,horizontal,vertical,nil,constants,direction,target,nil,nil,not is_throw and curve_key or nil)
+    velocity=raw_velocity(character,charge,aim,origin,horizontal,vertical,reported,constants,direction,target,nil,nil,not is_throw and curve_key or nil)
     if mouth and (target - origin).Magnitude <= 400 then
         local _, boundary = modules.Renderer.GetAuthoritativeMovementState()
         local lobby = workspace:FindFirstChild("Lobby")
@@ -3788,13 +3793,13 @@ local function solve_shot(target,charge,is_throw,initial_aim,post_retry)
                 ray.Origin = start
                 ray.CameraCFrame = CFrame.lookAt(start, start + ray.Direction)
                 local kick_direction = flat(ray.Direction) or direction
-                local speed = raw_velocity(character, charge, ray, start, horizontal, vertical, nil, constants, kick_direction, target, nil, nil, curve)
+                local speed = raw_velocity(character, charge, ray, start, horizontal, vertical, reported, constants, kick_direction, target, nil, nil, curve)
                 if not speed then return nil end
                 local normal_speed = speed:Dot(mouth.Forward)
                 if math.abs(normal_speed) < .01 then return nil end
                 local time = (mouth.PlanePosition - start):Dot(mouth.Forward) / normal_speed
                 if time <= 0 or time > 6 then return nil end
-                local spin = raw_spin(character, speed, nil, curve, charge)
+                local spin = raw_spin(character, speed, reported, curve, charge)
                 local ball = modules.Physics.NewState(start, speed, modules.Physics.BallRadius, 0, spin)
                 ball.LastKickerUserId = local_player.UserId
                 local sample
@@ -3857,7 +3862,7 @@ local function solve_shot(target,charge,is_throw,initial_aim,post_retry)
                     local position=mouth.PlanePosition+mouth.Lateral*math.clamp((target-mouth.PlanePosition):Dot(mouth.Lateral),-safeWidth*.7,safeWidth*.7)
                     local fallback=Vector3.new(position.X,math.clamp(target.Y,mouth.BottomY+shot_clearance(),mouth.TopY-shot_clearance()),position.Z)
                     if (fallback-target).Magnitude>.1 then
-                        return solve_shot(fallback,charge,is_throw,initial_aim,true)
+                        return solve_shot(fallback,charge,is_throw,initial_aim,true,reported)
                     end
                     return nil
                 end
@@ -3871,7 +3876,7 @@ local function solve_shot(target,charge,is_throw,initial_aim,post_retry)
     end
     if config.ShotPreview and not is_throw and state.TargetGoal and now-(state.ShotPredictionAt or 0)>.12 then
         state.ShotPredictionAt=now
-        local crossing=predict_shot_crossing(origin,velocity,charge,state.TargetGoal,curve_key)
+        local crossing=predict_shot_crossing(origin,velocity,charge,state.TargetGoal,curve_key,reported)
         state.ShotCrossing=crossing
     end
     if position then
@@ -4153,7 +4158,8 @@ local function aim_payload(original)
     end
     if (shot_redirect_enabled() or config.CurveShot or config.UnsavableShot or state.FlickVolley or state.VolleyTarget or(state.PrivateEditor and state.PrivateEditor.Enabled)or (config.FeintShot and state.FeintActive)) and shot_target() and not modules.Pass.IsCharging() and not is_goalkeeper()
         and(owns_ball()or modules.ClientShoot.IsCharging()or state.AutoShot or state.FlickVolley or state.VolleyTarget)then
-        return solve_shot(shot_target(), nil, false, original) or original
+        local charge=modules.ClientShoot.IsCharging()and modules.Shoot.GetChargeSecondsFromAlpha(modules.ClientShoot.GetFullChargeProgress()or 1,local_player.Character)or nil
+        return solve_shot(shot_target(), charge, false, original) or original
     end
     return original
 end
@@ -4205,7 +4211,8 @@ local function rewrite_command(command)
     end
     if not is_goalkeeper()and command.PassType=="Shot"and config.CurveShot then command.Curve=0 end
     if not is_goalkeeper()and command.PassType == "Shot" and (shot_redirect_enabled() or config.CurveShot or config.UnsavableShot or state.FlickVolley or state.VolleyTarget or(state.PrivateEditor and state.PrivateEditor.Enabled)or (config.FeintShot and state.FeintActive)) and shot_target() then
-        local ray, solved_velocity, _, direction, applied_curve = solve_shot(shot_target(), command.ChargeSeconds, false, command.AimDirection)
+        local reported=typeof(command.PlayerVelocity)=="Vector3"and command.PlayerVelocity or nil
+        local ray, solved_velocity, _, direction, applied_curve = solve_shot(shot_target(), command.ChargeSeconds, false, command.AimDirection, nil, reported)
         if ray then
             command.AimDirection = ray
             command.KickDirection = direction
@@ -4464,7 +4471,7 @@ local function install_hooks()
                     if attempt==3 then
                         target=Vector3.new(mouth.PlanePosition.X,mouth.BottomY+(mouth.TopY-mouth.BottomY)*.35,mouth.PlanePosition.Z)
                     end
-                    local ok,aim,candidate,from,direction,applied=pcall(solve_shot,safe_shot_target(target,mouth),args[1],false,args[2])
+                    local ok,aim,candidate,from,direction,applied=pcall(solve_shot,safe_shot_target(target,mouth),args[1],false,args[2],nil,args[6])
                     if ok and aim and candidate and safe(candidate,applied,from)then
                         args[2]=aim args[8]=direction args[9]=nil args[12]=applied args.n=math.max(args.n,12)
                         velocity=candidate recovered=true break
@@ -4492,7 +4499,7 @@ local function install_hooks()
                     args[2]=fake args[8]=flat(fake.Direction)args[9]=nil args[12]=0 args.n=math.max(args.n,12)
                 elseif custom or shot_redirect_enabled()or config.CurveShot or config.UnsavableShot or state.FlickVolley or state.VolleyTarget
                     or(config.FeintShot and state.FeintActive and state.FeintCommitted)then
-                    local aim,_,_,direction,curve=solve_shot(custom or shot_target(),args[1],false,args[2])
+                    local aim,_,_,direction,curve=solve_shot(custom or shot_target(),args[1],false,args[2],nil,args[6])
                     if aim then
                         args[2]=aim args[8]=direction args[9]=nil args[12]=curve args.n=math.max(args.n,12)
                     elseif config.CurveShot then
@@ -4829,8 +4836,24 @@ local function install_hooks()
             if state.SilentDiveThread==coroutine.running()then
                 options=type(options)=="table"and table.clone(options)or {}
                 options.Assist=type(options.Assist)=="table"and table.clone(options.Assist)or {}
-                options.Assist.YawRadians=0
-                options.OnCurveUpdated=nil
+                if type(state.DiveAssistOverride)=="table"then
+                    for k,v in pairs(state.DiveAssistOverride)do
+                        options.Assist[k]=v
+                    end
+                else
+                    if config.KeeperMode=="Silent"then
+                        options.Assist.YawRadians=0
+                        options.OnCurveUpdated=nil
+                    end
+                    if not config.SilentDiveBoost and type(state.DiveTargetDistance)=="number"then
+                        local base=modules.Dive.GetDistance(root.Parent)
+                        local desired=math.clamp(state.DiveTargetDistance,4,base)
+                        if desired<base-1.5 then
+                            options.Assist.ExtraDistance=desired-base
+                            options.Assist.TravelScale=math.clamp((options.Assist.TravelScale or 1)*math.sqrt(desired/base),.65,1.35)
+                        end
+                    end
+                end
                 if config.SilentDiveBoost then
                     local boost=math.clamp(tonumber(config.SilentDiveBoostMultiplier)or 1.2,1,2)
                     local base=modules.Dive.GetDistance(root.Parent)
@@ -4839,7 +4862,7 @@ local function install_hooks()
                     options.Assist.TravelScale=(options.Assist.TravelScale or 1)*math.sqrt(boost)
                 end
                 local result=table.pack(pcall(original,root,humanoid,choice,get_camera,options))
-                state.SilentDiveThread=nil state.AutomaticDiveThread=nil state.DiveDirection=nil state.DiveChoice=nil
+                state.SilentDiveThread=nil state.AutomaticDiveThread=nil state.DiveDirection=nil state.DiveChoice=nil state.DiveAssistOverride=nil state.DiveTargetDistance=nil
                 if not result[1]then error(result[2],0)end
                 return table.unpack(result,2,result.n)
             end
@@ -5179,20 +5202,88 @@ local function update_prediction()
     end
     state.Crossing = nil
     if config.AutoGoalkeeper and is_goalkeeper() then
-        local goal = goal_for(true)
+        local kicker = current.LastKickerUserId or state.LastBallCarrier
+        local friendlyPass = false
+        if kicker then
+            for _, actor in ipairs(state.Actors) do
+                if actor.UserId == kicker and actor.Friendly then
+                    friendlyPass = true
+                    break
+                end
+            end
+        end
+        local goal = not friendlyPass and goal_for(true) or nil
         if goal then
             local mouth=get_mouth(goal)
             local root=local_root()
             if mouth and root and current.Velocity:Dot(mouth.Forward)<-.1 then
-                local depth=math.clamp((root.Position-mouth.PlanePosition):Dot(mouth.Forward),1,12)
+                local lateral=Vector3.new(-mouth.Forward.Z,0,mouth.Forward.X)
+                local depth=math.clamp((root.Position-mouth.PlanePosition):Dot(mouth.Forward),1,8)
                 local plane=mouth.PlanePosition+mouth.Forward*depth
                 local center=Vector3.new(plane.X,(mouth.BottomY+mouth.TopY)*.5,plane.Z)
-                local box={CFrame=CFrame.lookAt(center,center+mouth.Forward),Size=Vector3.new(mouth.HalfWidth*2+2,mouth.TopY-mouth.BottomY+2,.8)}
-                local position,time=modules.Physics.GetFirstBoxEntry(current,boundary,box,now,2.5,false)
-                if position and time then state.Crossing={Position=position,Time=time,Box=box,CalculatedAt=os.clock()}end
+                local box={CFrame=CFrame.lookAt(center,center+mouth.Forward),Size=Vector3.new(mouth.HalfWidth*2+1,mouth.TopY-mouth.BottomY+6,.8)}
+                local position,time=modules.Physics.GetFirstBoxEntry(current,boundary,box,now,3.5,false)
+                if not position or not time then
+                    local goalCenter=Vector3.new(mouth.PlanePosition.X,(mouth.BottomY+mouth.TopY)*.5,mouth.PlanePosition.Z)
+                    local goalBox={CFrame=CFrame.lookAt(goalCenter,goalCenter+mouth.Forward),Size=Vector3.new(mouth.HalfWidth*2+1,mouth.TopY-mouth.BottomY+6,1.2)}
+                    position,time=modules.Physics.GetFirstBoxEntry(current,boundary,goalBox,now,3.5,false)
+                    if position and time then box=goalBox end
+                end
+                if position and time then
+                    local lat=math.clamp((position-mouth.PlanePosition):Dot(lateral),-(mouth.HalfWidth-.35),mouth.HalfWidth-.35)
+                    local fwd=(position-mouth.PlanePosition):Dot(mouth.Forward)
+                    local clamped=mouth.PlanePosition+lateral*lat+mouth.Forward*math.max(0,fwd)
+                    clamped=Vector3.new(clamped.X,position.Y,clamped.Z)
+                    state.Crossing={Position=clamped,Time=time,Box=box,CalculatedAt=os.clock()}
+                end
             end
         end
     end
+end
+
+local function is_friendly_user(userId)
+    if not userId then return false end
+    for _,actor in ipairs(state.Actors)do
+        if actor.UserId==userId and actor.Friendly then return true end
+    end
+    return false
+end
+
+local flying_item_ids={jetpack=true,shotgun=true,bazooka=true,grapplingHook=true,sledgehammer=true,rocketPunch=true}
+local function opt_module(path)
+    local ok,res=pcall(module,path)
+    return ok and res or nil
+end
+local jetpack_motion=opt_module("Modules.Actions.JetpackMotion")
+local grapple_motion=opt_module("Modules.Items.GrappleMotion")
+
+local function is_flying_jump_actor(actor,root,mouth)
+    if not actor or not actor.Character or not actor.Root or not actor.Root.Parent then return false end
+    if jetpack_motion and type(jetpack_motion.IsActive)=="function"then
+        local ok,active=pcall(jetpack_motion.IsActive,actor.Character)
+        if ok and active then return true end
+    end
+    if grapple_motion and type(grapple_motion.IsActive)=="function"then
+        local ok,active=pcall(grapple_motion.IsActive,actor.Character)
+        if ok and active then return true end
+    end
+    local itemId=actor.Character:GetAttribute("ItemId")
+    local hasFlyingItem=type(itemId)=="string"and flying_item_ids[itemId]
+    if not hasFlyingItem then
+        for _,child in ipairs(actor.Character:GetChildren())do
+            local cid=child:GetAttribute("ItemId")
+            if type(cid)=="string"and flying_item_ids[cid]then hasFlyingItem=true break end
+            local cname=string.lower(child.Name)
+            if cname:find("jetpack")or cname:find("shotgun")or cname:find("bazooka")or cname:find("rocket")or cname:find("grapple")or cname:find("sledge")then
+                hasFlyingItem=true break
+            end
+        end
+    end
+    local dy=actor.Root.Position.Y-(mouth and mouth.BottomY or root.Position.Y)
+    local vy=actor.Root.AssemblyLinearVelocity.Y
+    if hasFlyingItem and (dy>3 or vy>8)then return true end
+    if dy>4.8 and (vy>8 or actor.Root.AssemblyLinearVelocity.Magnitude>28)then return true end
+    return false
 end
 
 silent_keeper_dive=function(original,...)
@@ -5203,15 +5294,18 @@ silent_keeper_dive=function(original,...)
     local crossing=state.Crossing
     local now=modules.Clock.GetSmoothedServerTime()
     local carrier=modules.Renderer.GetOwnedUserId()
+    if carrier and is_friendly_user(carrier)then return original(...)end
     local goal=goal_for(true)
     if carrier then
         local position=goal and keeper_charge_crossing(goal,carrier)
         if position then crossing={Position=position,Time=now+.3}end
     end
-    if not crossing or crossing.Time<=now or crossing.Time-now>2.5 then return original(...)end
+    if not crossing or crossing.Time<=now or crossing.Time-now>3.5 then return original(...)end
     local ball,boundary=modules.Renderer.GetAuthoritativeMovementState()
     local current=ball and boundary and modules.Physics.GetStateAtTime(ball,now,boundary)
     if not goal or(not current and not carrier)then return original(...)end
+    local kicker=current and (current.LastKickerUserId or state.LastBallCarrier) or carrier
+    if not carrier and is_friendly_user(kicker)then return original(...)end
     local receiver=not carrier and likely_redirect_receiver(current,boundary,crossing,now,goal)
     if receiver then return original(...)end
     local mouth=get_mouth(goal)
@@ -5224,20 +5318,32 @@ silent_keeper_dive=function(original,...)
     local direction=flat(offset)or outward
     if not direction then return original(...)end
     local priorDirection,priorThread=state.DiveDirection,state.AutomaticDiveThread
+    local priorTarget,priorAssist=state.DiveTargetDistance,state.DiveAssistOverride
     state.DiveDirection=direction state.AutomaticDiveThread=coroutine.running()
+    state.DiveTargetDistance=Vector3.new(offset.X,0,offset.Z).Magnitude
     local result=table.pack(pcall(original,...))
-    state.DiveDirection=priorDirection state.AutomaticDiveThread=priorThread state.DiveChoice=nil
+    state.DiveDirection=priorDirection state.AutomaticDiveThread=priorThread state.DiveTargetDistance=priorTarget state.DiveAssistOverride=priorAssist state.DiveChoice=nil
     if not result[1]then error(result[2],0)end
     return table.unpack(result,2,result.n)
 end
 
-local function attempt_keeper_dive(direction)
+local function attempt_keeper_dive(direction,targetPosition,assistOverride)
     if not direction or os.clock()<(state.KeeperNextDiveAt or 0)then return false end
+    local root=local_root()
     state.DiveDirection=direction
     state.AutomaticDiveThread=coroutine.running()
+    state.DiveAssistOverride=assistOverride
+    if root and typeof(targetPosition)=="Vector3"then
+        local d=targetPosition-root.Position
+        state.DiveTargetDistance=Vector3.new(d.X,0,d.Z).Magnitude
+    else
+        state.DiveTargetDistance=nil
+    end
     local accepted=guarded("keeper dive",modules.Keeper.Dive)
     state.DiveDirection=nil
     state.AutomaticDiveThread=nil
+    state.DiveAssistOverride=nil
+    state.DiveTargetDistance=nil
     state.DiveChoice=nil
     state.KeeperNextDiveAt=os.clock()+(accepted and modules.Dive.Constants.RepeatDelaySeconds or .25)
     return accepted==true
@@ -5363,6 +5469,16 @@ end
 likely_redirect_receiver=function(current,boundary,crossing,now,defendedGoal)
     if not config.KeeperAntiRedirect then return nil end
     local kicker=current.LastKickerUserId or state.LastBallCarrier
+    if modules.Renderer.GetVolleyLockUserId then
+        local ok_v,volleyUser=pcall(modules.Renderer.GetVolleyLockUserId)
+        if ok_v and volleyUser and volleyUser~=kicker and not is_friendly_user(volleyUser)then
+            for _,actor in ipairs(state.Actors)do
+                if actor.UserId==volleyUser and actor.Root.Parent then
+                    return {UserId=volleyUser,Time=now+.15,Position=current.Position,Kicker=kicker,Velocity=current.Velocity,Root=actor.Root}
+                end
+            end
+        end
+    end
     local cached=state.RedirectPrediction
     local spin=current.Spin or Vector3.zero
     if cached and not cached.Receiver and now-cached.At<.015 and cached.Kicker==kicker and cached.Goal==defendedGoal
@@ -5370,7 +5486,7 @@ likely_redirect_receiver=function(current,boundary,crossing,now,defendedGoal)
         and(current.Velocity-cached.Velocity).Magnitude<8 and(current.Position-cached.Position).Magnitude<3 then
         return cached.Receiver
     end
-    local horizon=1.6
+    local horizon=1.8
     local goalAt
     if defendedGoal then
         local m=get_mouth(defendedGoal)
@@ -5381,19 +5497,27 @@ likely_redirect_receiver=function(current,boundary,crossing,now,defendedGoal)
             goalAt=time
         end
     end
-    if goalAt then horizon=math.min(horizon,math.max(0,goalAt-now-.005))end
+    if crossing and crossing.Time then
+        goalAt=goalAt and math.min(goalAt,crossing.Time+.05)or(crossing.Time+.05)
+    end
+    if goalAt then horizon=math.min(horizon,math.max(0,goalAt-now))end
     if horizon<=.005 then return nil end
+    local sessions=state.KeeperChargeSessions
     local receivers={}
     for _,actor in state.Actors do
         if not actor.Friendly and actor.UserId~=kicker and actor.Root.Parent
             and actor.Character.Parent and not actor.Character:GetAttribute("Ragdolled")then
+            local session=sessions and sessions[actor.UserId]
+            local chargingRedirect=type(session)=="table"and(session.PassType=="Shot"or session.AimLockedAt~=nil)
             local distance=(actor.Root.Position-current.Position).Magnitude
-            if distance<current.Velocity.Magnitude*horizon+16 then
+            if distance<current.Velocity.Magnitude*horizon+(chargingRedirect and 28 or 20)then
                 local queryRoot=modules.Receiving.GetCharacterRoot(actor.Character)or actor.Root
                 local boxes={modules.Receiving.GetReceiveHitbox(actor.Character)}
                 if modules.Hitboxes.Kick then boxes[#boxes+1]=modules.Hitboxes.Kick end
+                if modules.Hitboxes.AirReceive then boxes[#boxes+1]=modules.Hitboxes.AirReceive end
+                local pad=chargingRedirect and Vector3.new(12,10,12)or Vector3.new(10,8,10)
                 for index,box in ipairs(boxes)do
-                    boxes[index]={Size=box.Size+Vector3.new(8,4,8),CFrameOffset=box.CFrameOffset,Shape=box.Shape}
+                    boxes[index]={Size=box.Size+pad,CFrameOffset=box.CFrameOffset,Shape=box.Shape}
                 end
                 receivers[#receivers+1]={Actor=actor,Root=queryRoot,Hitboxes=boxes}
             end
@@ -5455,39 +5579,64 @@ local function keeper_step()
     if state.RedirectReceiverUntil and os.clock()>state.RedirectReceiverUntil then
         state.RedirectReceiver=nil state.RedirectReceiverUntil=nil
     end
+    if carrier and is_friendly_user(carrier)then
+        state.RedirectReceiver=nil state.RedirectReceiverUntil=nil state.RedirectContact=nil
+        return keeper_position_step(root,goal,mouth,carrier)
+    end
     local contactDelay=.08
-    if config.KeeperDiveOnContact and carrier and os.clock()-(state.KeeperCarrierSince or 0)>=contactDelay
+    if (config.KeeperDiveOnContact or config.AntiFlyingJump) and carrier and os.clock()-(state.KeeperCarrierSince or 0)>=contactDelay
         and not modules.Dive.IsDiveConstraintActive(root)
         and not modules.Tackle.IsSlideTackling()then
         local zone=goal.Parent and goal.Parent:FindFirstChild("Goalkeeper")
-        local nearest,nearestDistance=nil,config.KeeperDiveRange
+        local nearest,nearestDistance,nearestActor=nil,config.KeeperDiveRange,nil
         local ball=modules.Renderer.GetPosition()
         for _,actor in ipairs(state.Actors)do
             if actor.UserId==carrier and not actor.Friendly and actor.Root.Parent and actor.Character.Parent
                 and not actor.Character:GetAttribute("Ragdolled")
-                and (not ball or (ball-actor.Root.Position).Magnitude<=6)then
-                local predicted=actor.Root.Position+actor.Root.AssemblyLinearVelocity*config.KeeperContactLead
-                local inside=false
-                if zone and zone:IsA("BasePart")then
-                    local p=zone.CFrame:PointToObjectSpace(predicted)
-                    inside=math.abs(p.X)<=zone.Size.X*.5 and math.abs(p.Z)<=zone.Size.Z*.5
-                        and math.abs(p.Y)<=zone.Size.Y*.5+4
-                else
-                    local relative=predicted-mouth.PlanePosition
-                    inside=math.abs(relative:Dot(mouth.Lateral))<=mouth.HalfWidth+30
-                        and math.abs(relative:Dot(mouth.Forward))<=35
-                end
-                if inside then
-                    local delta=predicted-root.Position
-                    local distance=Vector3.new(delta.X,0,delta.Z).Magnitude
-                    if distance<nearestDistance then nearest,nearestDistance=predicted,distance end
+                and (not ball or (ball-actor.Root.Position).Magnitude<=8)then
+                local flying=config.AntiFlyingJump and is_flying_jump_actor(actor,root,mouth)
+                if config.KeeperDiveOnContact or flying then
+                    local predicted=actor.Root.Position+actor.Root.AssemblyLinearVelocity*(flying and math.max(config.KeeperContactLead,.14)or config.KeeperContactLead)
+                    local inside=false
+                    if zone and zone:IsA("BasePart")then
+                        local p=zone.CFrame:PointToObjectSpace(predicted)
+                        inside=math.abs(p.X)<=zone.Size.X*.5+(flying and 4 or 0)and math.abs(p.Z)<=zone.Size.Z*.5+(flying and 4 or 0)
+                            and math.abs(p.Y)<=zone.Size.Y*.5+(flying and 18 or 4)
+                    else
+                        local relative=predicted-mouth.PlanePosition
+                        inside=math.abs(relative:Dot(mouth.Lateral))<=mouth.HalfWidth+30
+                            and math.abs(relative:Dot(mouth.Forward))<=35
+                    end
+                    if inside then
+                        local delta=predicted-root.Position
+                        local distance=Vector3.new(delta.X,0,delta.Z).Magnitude
+                        local range=flying and (config.KeeperDiveRange+4) or config.KeeperDiveRange
+                        if distance<range and distance<nearestDistance+(flying and 4 or 0)then
+                            nearest,nearestDistance,nearestActor=predicted,distance,actor
+                        end
+                    end
                 end
             end
         end
         if nearest then
-            local direction=flat(nearest-root.Position)
+            local direction=flat(nearest-root.Position)or mouth.Forward
             if direction and os.clock()>=(state.KeeperNextDiveAt or 0)then
-                return attempt_keeper_dive(direction)
+                local bodyAssist
+                if nearestActor and config.AntiFlyingJump and is_flying_jump_actor(nearestActor,root,mouth)then
+                    if modules.DiveAssist and type(modules.DiveAssist.GetBodyAssist)=="function"then
+                        local ok_b,ba=pcall(modules.DiveAssist.GetBodyAssist,root,direction,{
+                            Position=nearestActor.Root.Position,
+                            Velocity=nearestActor.Root.AssemblyLinearVelocity,
+                            GroundY=mouth.BottomY
+                        })
+                        if ok_b and type(ba)=="table"then bodyAssist=ba end
+                    end
+                    if not bodyAssist and nearest.Y-root.Position.Y>2.5 then
+                        local lift=math.clamp((nearest.Y-root.Position.Y)*3.2,6,18)
+                        bodyAssist={InitialVerticalVelocity=modules.Dive.Constants.InitialVerticalVelocity+lift,Gravity=modules.Dive.Constants.GravityStudsPerSecondSquared}
+                    end
+                end
+                return attempt_keeper_dive(direction,nearest,bodyAssist)
             end
         end
     end
@@ -5497,38 +5646,93 @@ local function keeper_step()
     if not ball_state or not boundary or modules.Renderer.GetOwnedUserId()then state.Crossing=nil return false end
     local current=modules.Physics.GetStateAtTime(ball_state,now,boundary)
     if not current then state.Crossing=nil return false end
+    local kicker=current.LastKickerUserId or state.LastBallCarrier
+    if is_friendly_user(kicker)then
+        state.Crossing=nil
+        state.RedirectReceiver=nil state.RedirectReceiverUntil=nil state.RedirectContact=nil
+        return keeper_position_step(root,goal,mouth,nil)
+    end
+    if config.AntiFlyingJump and not modules.Dive.IsDiveConstraintActive(root)and not modules.Tackle.IsSlideTackling()and os.clock()>=(state.KeeperNextDiveAt or 0)then
+        for _,actor in ipairs(state.Actors)do
+            if not actor.Friendly and is_flying_jump_actor(actor,root,mouth)then
+                local dBall=(actor.Root.Position-current.Position).Magnitude
+                local dRoot=Vector3.new(actor.Root.Position.X-root.Position.X,0,actor.Root.Position.Z-root.Position.Z).Magnitude
+                if dBall<=14 and dRoot<=config.KeeperDiveRange+4 and (actor.Root.Position-mouth.PlanePosition):Dot(mouth.Forward)<=28 then
+                    local predicted=actor.Root.Position+actor.Root.AssemblyLinearVelocity*.14
+                    local direction=flat(predicted-root.Position)or mouth.Forward
+                    local bodyAssist
+                    if modules.DiveAssist and type(modules.DiveAssist.GetBodyAssist)=="function"then
+                        local ok_b,ba=pcall(modules.DiveAssist.GetBodyAssist,root,direction,{
+                            Position=actor.Root.Position,
+                            Velocity=actor.Root.AssemblyLinearVelocity,
+                            GroundY=mouth.BottomY
+                        })
+                        if ok_b and type(ba)=="table"then bodyAssist=ba end
+                    end
+                    if not bodyAssist and predicted.Y-root.Position.Y>2.5 then
+                        local lift=math.clamp((predicted.Y-root.Position.Y)*3.2,6,18)
+                        bodyAssist={InitialVerticalVelocity=modules.Dive.Constants.InitialVerticalVelocity+lift,Gravity=modules.Dive.Constants.GravityStudsPerSecondSquared}
+                    end
+                    return attempt_keeper_dive(direction,predicted,bodyAssist)
+                end
+            end
+        end
+    end
     local receiver=guarded("redirect prediction",likely_redirect_receiver,current,boundary,crossing,now,goal)
     local watched=state.RedirectContact
-    local kicker=current.LastKickerUserId or state.LastBallCarrier
     if not receiver and config.KeeperAntiRedirect and watched and watched.Kicker==kicker
-        and now>=watched.Time-.06 and now<=watched.Time+.1
-        and watched.Root.Parent and(current.Position-watched.Root.Position).Magnitude<=16
+        and os.clock()<=(state.RedirectReceiverUntil or 0)then
+        receiver=watched
+    end
+    if not receiver and config.KeeperAntiRedirect and watched and watched.Kicker==kicker
+        and now>=watched.Time-.06 and now<=watched.Time+.15
+        and watched.Root.Parent and(current.Position-watched.Root.Position).Magnitude<=18
         and current.Velocity.Magnitude>1 and watched.Velocity.Magnitude>1
-        and current.Velocity.Unit:Dot(watched.Velocity.Unit)>.94 then
+        and current.Velocity.Unit:Dot(watched.Velocity.Unit)>.92 then
         receiver=watched
     end
     if receiver then
         state.RedirectContact=receiver
         state.RedirectReceiver=receiver.UserId
-        state.RedirectReceiverUntil=os.clock()+.18
+        state.RedirectReceiverUntil=os.clock()+.28
         state.MoveDirection=nil state.DiveDirection=nil
         state.KeeperPositionDirection=nil state.KeeperPositionMoving=false
         return false
     end
     state.RedirectReceiver=nil state.RedirectReceiverUntil=nil state.RedirectContact=nil
+    local reach=modules.Dive.GetDistance(local_player.Character)
+    local contact=modules.Dive.Constants.SaveReachStuds or 2
+    if not crossing then
+        local fwd=(current.Position-mouth.PlanePosition):Dot(mouth.Forward)
+        local lat=math.abs((current.Position-mouth.PlanePosition):Dot(mouth.Lateral))
+        local distToKeeper=(current.Position-root.Position).Magnitude
+        local towardGoal=current.Velocity:Dot(mouth.Forward)<-.1
+        if (towardGoal and fwd>-1 and fwd<=reach+10 and lat<=mouth.HalfWidth+4) or (distToKeeper<=reach+4 and current.Velocity.Magnitude>8 and fwd>-1 and fwd<=24)then
+            local goalCenter=Vector3.new(mouth.PlanePosition.X,(mouth.BottomY+mouth.TopY)*.5,mouth.PlanePosition.Z)
+            local goalBox={CFrame=CFrame.lookAt(goalCenter,goalCenter+mouth.Forward),Size=Vector3.new(mouth.HalfWidth*2+2,mouth.TopY-mouth.BottomY+6,1.5)}
+            local pos,tm=modules.Physics.GetFirstBoxEntry(current,boundary,goalBox,now,1.5,false)
+            if not pos or not tm then
+                pos=current.Position+current.Velocity*math.clamp(distToKeeper/math.max(current.Velocity.Magnitude,1),0,.12)
+                tm=now+math.clamp(distToKeeper/math.max(current.Velocity.Magnitude,1),.02,.12)
+            end
+            crossing={Position=pos,Time=tm,Box=goalBox,CalculatedAt=os.clock()}
+        end
+    end
     if not crossing then return keeper_position_step(root,goal,mouth,nil)end
-    if current.Velocity:Dot(mouth.Forward)>=-.1 then state.Crossing=nil return false end
+    if current.Velocity:Dot(mouth.Forward)>=-.1 and (current.Position-root.Position).Magnitude>reach+3 then state.Crossing=nil return false end
     local remaining=crossing.Time-modules.Clock.GetSmoothedServerTime()
     if remaining<=0 then state.Crossing=nil return false end
     local delta=crossing.Position-root.Position
     local horizontal=Vector3.new(delta.X,0,delta.Z)
     local distance=horizontal.Magnitude
-    local reach=modules.Dive.GetDistance(local_player.Character)
-    local contact=modules.Dive.Constants.SaveReachStuds or 2
     local travel=modules.Dive.GetCurveSecondsForTravel(math.clamp(distance-contact,0,reach),reach)
     local threshold=travel+config.KeeperReaction+.05+(timing and math.min(timing.Lead()*.6,.075)or 0)
     if distance>reach+contact then
         state.MoveDirection=flat(delta)
+        return true
+    end
+    if current.Velocity.Magnitude<32 and remaining>.28 and (distance<=3.5 or distance/16<remaining-.15)then
+        if distance>.75 then state.MoveDirection=flat(delta)end
         return true
     end
     if remaining>threshold then
@@ -5537,10 +5741,12 @@ local function keeper_step()
     end
     local position,time=crossing.Position,crossing.Time
     if os.clock()-(crossing.CalculatedAt or 0)>.06 then
-        position,time=modules.Physics.GetFirstBoxEntry(current,boundary,crossing.Box,now,2.5,false)
+        position,time=modules.Physics.GetFirstBoxEntry(current,boundary,crossing.Box,now,3.5,false)
         crossing.CalculatedAt=os.clock()
     end
-    if not position or not time then state.Crossing=nil return false end
+    if not position or not time then
+        position,time=crossing.Position,crossing.Time
+    end
     crossing.Position,crossing.Time=position,time
     delta=position-root.Position
     horizontal=Vector3.new(delta.X,0,delta.Z)
@@ -5554,7 +5760,12 @@ local function keeper_step()
     end
     local ball=modules.Renderer.GetPosition()
     local direction=flat(delta)or(ball and flat(ball-root.Position))or mouth.Forward
-    attempt_keeper_dive(direction)
+    local assistInfo
+    if modules.DiveAssist and type(modules.DiveAssist.GetAssist)=="function"then
+        local ok_a,info=pcall(modules.DiveAssist.GetAssist,current,boundary,root,direction,now)
+        if ok_a and type(info)=="table"then assistInfo=info end
+    end
+    attempt_keeper_dive(direction,position,assistInfo)
     return true
 end
 
