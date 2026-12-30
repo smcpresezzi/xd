@@ -425,7 +425,7 @@ local config={
 
 local state={
     Alive=true,Connections={},Errors={},Target=nil,RageTarget=nil,Chams={},Esp={},
-    TriggerAt=0,MeleeAt=0,RageAt=0,ShotWindow=0,SpinYaw=0,JitterFlip=1,ChokeTick=0,
+    TriggerAt=0,MeleeAt=0,RageAt=0,RageFiring=false,ShotWindow=0,SpinYaw=0,JitterFlip=1,ChokeTick=0,
     OriginalWalkSpeed=nil,OriginalFOV=nil,OriginalAutoRotate=nil,DesyncCF=nil,
     FlyBV=nil,FlyBG=nil,CosmeticsDone=false,CosmeticsBackup=nil,
     CameraCtrl=nil,FighterCtrl=nil,DuelCtrl=nil,EspDirty=false,ChamsDirty=false,FOVBound=false,
@@ -1446,7 +1446,7 @@ local function step_combat()
             end
         end
     end
-    if config.Ragebot and os.clock()>=state.RageAt then
+    if config.Ragebot and not state.RageFiring and os.clock()>=state.RageAt then
         local lf=state.FighterCtrl and state.FighterCtrl.LocalFighter
         if fighter_alive(lf)and is_holding_gun(lf)then
             local item=lf.EquippedItem
@@ -1464,8 +1464,14 @@ local function step_combat()
             if not busy then
                 local target=get_rage_target()
                 if target and target.Part then
-                    state.RageAt=os.clock()+math.max(config.RageFireDelay,20)/1000
-                    pcall(lf.Input,lf,"StartShooting")
+                    state.RageFiring=true
+                    state.RageAt=os.clock()+math.max(config.RageFireDelay,50)/1000
+                    task.spawn(function()
+                        pcall(lf.Input,lf,"StartShooting")
+                        task.wait(.03)
+                        if state.Alive then pcall(lf.Input,lf,"FinishShooting")end
+                        state.RageFiring=false
+                    end)
                 end
             end
         else
