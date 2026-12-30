@@ -5120,19 +5120,17 @@ likely_redirect_receiver=function(current,boundary,crossing,now,defendedGoal)
     end
     local horizon=1.8
     local goalAt
-    if defendedGoal then
-        local m=get_mouth(defendedGoal)
-        if m then
-            local center=Vector3.new(m.PlanePosition.X,(m.BottomY+m.TopY)*.5,m.PlanePosition.Z)
-            local plane={CFrame=CFrame.lookAt(center,center+m.Forward),Size=Vector3.new(m.HalfWidth*2,m.TopY-m.BottomY,.05)}
-            local _,time=modules.Physics.GetFirstBoxEntry(current,boundary,plane,now,horizon,false)
-            goalAt=time
-        end
+    local m=defendedGoal and get_mouth(defendedGoal)
+    if m then
+        local center=Vector3.new(m.PlanePosition.X,(m.BottomY+m.TopY)*.5,m.PlanePosition.Z)
+        local plane={CFrame=CFrame.lookAt(center,center+m.Forward),Size=Vector3.new(m.HalfWidth*2,m.TopY-m.BottomY,.05)}
+        local _,time=modules.Physics.GetFirstBoxEntry(current,boundary,plane,now,horizon,false)
+        goalAt=time
     end
     if crossing and crossing.Time then
         goalAt=goalAt and math.min(goalAt,crossing.Time+.05)or(crossing.Time+.05)
     end
-    if goalAt then horizon=math.min(horizon,math.max(0,goalAt-now))end
+    if goalAt then horizon=math.min(horizon,math.max(0,goalAt-now-.12))end
     if horizon<=.005 then return nil end
     local sessions=state.KeeperChargeSessions
     local receivers={}
@@ -5141,13 +5139,15 @@ likely_redirect_receiver=function(current,boundary,crossing,now,defendedGoal)
             and actor.Character.Parent and not actor.Character:GetAttribute("Ragdolled")then
             local session=sessions and sessions[actor.UserId]
             local chargingRedirect=type(session)=="table"and(session.PassType=="Shot"or session.AimLockedAt~=nil)
+            local nearPost=m and (actor.Root.Position-m.PlanePosition):Dot(m.Forward)<=5.5
+                and math.abs((actor.Root.Position-m.PlanePosition):Dot(m.Lateral))<=m.HalfWidth+6
             local distance=(actor.Root.Position-current.Position).Magnitude
-            if distance<current.Velocity.Magnitude*horizon+(chargingRedirect and 28 or 20)then
+            if not nearPost and distance<current.Velocity.Magnitude*horizon+(chargingRedirect and 24 or 16)then
                 local queryRoot=modules.Receiving.GetCharacterRoot(actor.Character)or actor.Root
                 local boxes={modules.Receiving.GetReceiveHitbox(actor.Character)}
                 if modules.Hitboxes.Kick then boxes[#boxes+1]=modules.Hitboxes.Kick end
                 if modules.Hitboxes.AirReceive then boxes[#boxes+1]=modules.Hitboxes.AirReceive end
-                local pad=chargingRedirect and Vector3.new(12,10,12)or Vector3.new(10,8,10)
+                local pad=chargingRedirect and Vector3.new(8,8,8)or Vector3.new(6,6,6)
                 for index,box in ipairs(boxes)do
                     boxes[index]={Size=box.Size+pad,CFrameOffset=box.CFrameOffset,Shape=box.Shape}
                 end
@@ -5323,12 +5323,17 @@ local function keeper_step()
         and current.Velocity.Unit:Dot(watched.Velocity.Unit)>.92 then
         receiver=watched
     end
+    if receiver and crossing and crossing.Time-now<=.22 then
+        receiver=nil
+    end
     if receiver then
         state.RedirectContact=receiver
         state.RedirectReceiver=receiver.UserId
         state.RedirectReceiverUntil=os.clock()+.28
-        state.MoveDirection=nil state.DiveDirection=nil
-        state.KeeperPositionDirection=nil state.KeeperPositionMoving=false
+        state.DiveDirection=nil
+        if not keeper_position_step(root,goal,mouth,receiver.UserId)then
+            state.MoveDirection=flat(receiver.Position-root.Position)
+        end
         return false
     end
     state.RedirectReceiver=nil state.RedirectReceiverUntil=nil state.RedirectContact=nil
