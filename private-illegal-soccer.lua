@@ -4403,11 +4403,22 @@ local function install_hooks()
     end
     patch(modules.GoalEffects,"Play",function(original)
         return function(name,position,goal_part)
-            if config.GoalEffectChanger and config.GoalEffect~="Default"
-                and os.clock()-(state.LastShotAt or -math.huge)<6 then
-                name=config.GoalEffect
+            if config.GoalEffectChanger and config.GoalEffect~="Default" then
+                local ball_state=modules.Renderer.GetAuthoritativeMovementState()
+                local lastKicker=ball_state and ball_state.LastKickerUserId
+                if lastKicker==local_player.UserId or os.clock()-(state.LastShotAt or -math.huge)<18 then
+                    name=config.GoalEffect
+                end
             end
             return original(name,position,goal_part)
+        end
+    end)
+    patch(modules.Renderer,"SetSkin",function(original)
+        return function(ball_id,skin_name,...)
+            if config.BallChanger and config.BallSkin~="Default"and ball_id==state.SkinBallId and not state.RestoringBallSkin then
+                skin_name=config.BallSkin
+            end
+            return original(ball_id,skin_name,...)
         end
     end)
     patch(modules.KickCore,"GetLaunchMultiplier",function(original)
@@ -4581,7 +4592,7 @@ local function install_hooks()
                 if name=="Start"and type(command)=="table"and command.PassType=="Shot"and spinShot then
                     guarded("spin shoot",spinShot.Begin,command.AimDirection)
                 end
-                if name=="Release"and type(command)=="table"and command.PassType=="Shot"then
+                if name=="Release"and type(command)=="table"then
                     if not state.MagnetSteal then state.LastShotTarget=shot_target() state.LastShotAt=os.clock() end
                 end
                 local result=table.pack(original(command,...))
@@ -5889,14 +5900,16 @@ end
 
 local function restore_jersey()
     local character,applied,original=state.JerseyCharacter,state.JerseyApplied,state.JerseyOriginal
-    if character and applied and applied.Parent==character then
-        local humanoid=character:FindFirstChildOfClass("Humanoid")
-        if humanoid then
-            applied:Destroy()
-            if original then
-                local ok=pcall(humanoid.AddAccessory,humanoid,original)
-                if ok then original=nil end
-            end
+    if character and applied and applied.Parent==character and original then
+        local handle=applied:FindFirstChild("Handle")
+        local origHandle=original:FindFirstChild("Handle")
+        if handle and handle:IsA("MeshPart") and origHandle and origHandle:IsA("MeshPart") then
+            pcall(handle.ApplyMesh,handle,origHandle)
+            local sa=handle:FindFirstChildOfClass("SurfaceAppearance")
+            if sa then sa:Destroy()end
+            local origSa=origHandle:FindFirstChildOfClass("SurfaceAppearance")
+            if origSa then origSa:Clone().Parent=handle end
+            handle.Color=origHandle.Color
         end
     end
     if original then original:Destroy()end
@@ -5911,43 +5924,24 @@ local function jersey_step()
     local character=local_player.Character
     if character~=state.JerseyCharacter and state.JerseyCharacter then restore_jersey()end
     if not character then return end
-    local humanoid=character:FindFirstChildOfClass("Humanoid")
     local current=character:FindFirstChild("TeamJersey")
-    if not humanoid or not current then return end
+    local handle=current and current:FindFirstChild("Handle")
+    if not current or not handle or not handle:IsA("MeshPart") then return end
     if current==state.JerseyApplied and state.JerseyName==config.JerseySkin then return end
-    if state.JerseyCharacter then restore_jersey()end
-    current=character:FindFirstChild("TeamJersey")
-    if not current then return end
-    local original=current:Clone()
-    local handle=modules.Jerseys.GetGarment(config.JerseySkin):Clone()
-    handle.Name="Handle" handle.Anchored=false handle.CanCollide=false
-    handle.CanQuery=false handle.CanTouch=false handle.Massless=true
-    local wrap=handle:FindFirstChildOfClass("WrapLayer")
-    if wrap then wrap.Order=10 end
-    local oldHandle=current:FindFirstChild("Handle")
-    if oldHandle then
-        local color=oldHandle.Color
-        modules.Jerseys.Paint(handle,color)
-        for _,child in ipairs(handle:GetChildren())do
-            if child.Name=="BackNumber"or child.Name=="Serial"then child:Destroy()end
-        end
-        for _,child in ipairs(oldHandle:GetChildren())do
-            if child.Name=="BackNumber"or child.Name=="Serial"then child:Clone().Parent=handle end
-        end
+    local ok_g,garment=pcall(modules.Jerseys.GetGarment,config.JerseySkin)
+    if not ok_g or not garment or not garment:IsA("MeshPart") then return end
+    if not state.JerseyOriginal or state.JerseyCharacter~=character then
+        state.JerseyOriginal=current:Clone()
     end
-    local accessory=Instance.new("Accessory")
-    accessory.Name="TeamJersey" accessory.AccessoryType=Enum.AccessoryType.Shirt
-    accessory:SetAttribute("JerseyTeamColor",current:GetAttribute("JerseyTeamColor"))
-    handle.Parent=accessory
-    current:Destroy()
-    local ok=pcall(humanoid.AddAccessory,humanoid,accessory)
-    if not ok then
-        accessory:Destroy()
-        pcall(humanoid.AddAccessory,humanoid,original)
-        return
-    end
-    state.JerseyCharacter=character state.JerseyApplied=accessory
-    state.JerseyOriginal=original state.JerseyName=config.JerseySkin
+    local color=handle.Color
+    pcall(handle.ApplyMesh,handle,garment)
+    local oldSa=handle:FindFirstChildOfClass("SurfaceAppearance")
+    if oldSa then oldSa:Destroy()end
+    local newSa=garment:FindFirstChildOfClass("SurfaceAppearance")
+    if newSa then newSa:Clone().Parent=handle end
+    pcall(modules.Jerseys.Paint,handle,color)
+    state.JerseyCharacter=character state.JerseyApplied=current
+    state.JerseyName=config.JerseySkin
 end
 
 local function automation_step()
@@ -5955,13 +5949,21 @@ local function automation_step()
     if ready("jersey",.3)then guarded("jersey",jersey_step)end
     if identity and(config.NameSpoofer or config.LevelSpoofer or config.WinStreakSpoofer)
         and ready("identity",.25)then guarded("identity",identity.Step)end
-    if ready("ball skin",.25) then
-        local owned=config.BallChanger and config.BallSkin~="Default" and owns_ball()
-        if owned then
+    if ready("ball skin",.1) then
+        local owner=modules.Renderer.GetOwnedUserId()
+        local active=config.BallChanger and config.BallSkin~="Default"
+            and (owns_ball() or (not owner and os.clock()-(state.LastShotAt or -math.huge)<8))
+        if active then
             local ball_id=modules.Renderer.GetMatchBallId()
+            if not ball_id and (modules.Practice.IsActive()or modules.Practice.IsInWing()) and modules.Renderer.GetNearestPracticeBallId then
+                local root=local_root()
+                if root then ball_id=modules.Renderer.GetNearestPracticeBallId(root.Position) end
+            end
             if ball_id then
                 if state.SkinBallId and state.SkinBallId~=ball_id then
+                    state.RestoringBallSkin=true
                     pcall(modules.Renderer.SetSkin,state.SkinBallId,state.OriginalBallSkin)
+                    state.RestoringBallSkin=false
                     state.SkinBallId=nil
                 end
                 if not state.SkinBallId then
@@ -5973,7 +5975,9 @@ local function automation_step()
                 end
             end
         elseif state.SkinBallId then
+            state.RestoringBallSkin=true
             pcall(modules.Renderer.SetSkin,state.SkinBallId,state.OriginalBallSkin)
+            state.RestoringBallSkin=false
             state.SkinBallId=nil
             state.OriginalBallSkin=nil
         end
@@ -6358,6 +6362,9 @@ local function set_config(key,value)
     if key=="IgnoreCorrections"then set_correction_block(value)end
     if key=="AntiRagdoll"and not value then modules.Movement.ClearServerRagdollSuppression("AxisSoccer")end
     if key=="SpeedBoost"and not value then modules.Movement.ClearMultiplier("AxisSoccerSpeed")end
+    if (key=="GoalEffectChanger"or key=="GoalEffect")and config.GoalEffectChanger and config.GoalEffect~="Default"and modules.GoalEffects.Preload then
+        pcall(modules.GoalEffects.Preload,{config.GoalEffect})
+    end
     if key=="AutoSprint"and not value and state.OwnedSprintToggle then
         if modules.Sprint.IsSprintButtonToggled()then modules.Sprint.ToggleSprintButton()end
         state.OwnedSprintToggle=false
