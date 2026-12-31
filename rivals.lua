@@ -15,6 +15,46 @@ end
 local env=get_env()
 if env.AxisRivalsCleanup then pcall(env.AxisRivalsCleanup)end
 
+local function is_ac_source(s)
+    return type(s)=="string"and(s:find("LocalScript3",1,true)or s:find("MiscellaneousController",1,true))~=nil
+end
+
+local function run_early_bypass()
+    local okRF,rf=pcall(game.GetService,game,"ReplicatedFirst")
+    local ls3=okRF and rf and rf:FindFirstChild("LocalScript3")
+    local ps=local_player and local_player:FindFirstChild("PlayerScripts")
+    local ctrls=ps and ps:FindFirstChild("Controllers")
+    local mc=ctrls and ctrls:FindFirstChild("MiscellaneousController")
+    if type(getconnections)=="function"then
+        local sigs={}
+        local okSC,sc=pcall(game.GetService,game,"ScriptContext")
+        if okSC and sc and sc.Error then sigs[#sigs+1]=sc.Error end
+        local okLS,ls=pcall(game.GetService,game,"LogService")
+        if okLS and ls and ls.MessageOut then sigs[#sigs+1]=ls.MessageOut end
+        for _,sig in ipairs(sigs)do
+            local ok,conns=pcall(getconnections,sig)
+            if ok and type(conns)=="table"then
+                for _,c in ipairs(conns)do
+                    local fn=c.Function
+                    if type(fn)=="function"then
+                        local hit=false
+                        local okS,src=pcall(debug.info,fn,"s")
+                        if okS and is_ac_source(src)then hit=true end
+                        if not hit and type(getfenv)=="function"then
+                            local okE,envT=pcall(getfenv,fn)
+                            local scr=okE and type(envT)=="table"and rawget(envT,"script")
+                            if scr and(scr==ls3 or scr==mc or scr.Name=="LocalScript3"or scr.Name=="MiscellaneousController")then hit=true end
+                        end
+                        if hit then pcall(function()if c.Disable then c:Disable()else c:Disconnect()end end)end
+                    end
+                end
+            end
+        end
+    end
+end
+pcall(run_early_bypass)
+task.wait()
+
 local TP_PAYLOAD=[==[
 if not game:IsLoaded()then game.Loaded:Wait()end
 if game.GameId~=6035872082 then return end
@@ -29,12 +69,8 @@ local e=(type(getgenv)=="function"and getgenv())or _G
 if e.AxisRivalsQueuedRanJob==game.JobId then return end
 e.AxisRivalsQueuedRanJob=game.JobId
 local ok=pcall(function()
-    local path=(isfile and isfile("rivals.lua")and "rivals.lua")
-        or(isfile and isfile("axisscript/rivals.lua")and "axisscript/rivals.lua")
-        or(isfile and isfile("axis/rivals.lua")and "axis/rivals.lua")
-    local src=path and readfile and readfile(path)
-        or game:HttpGet("https://raw.githubusercontent.com/lofaif1234/axisui/main/login-loader.lua",true)
-    local fn=src and loadstring(src,"AxisRivalsTP")
+    local src=game:HttpGet("https://raw.githubusercontent.com/lofaif1234/axisui/main/login-loader.lua",true)
+    local fn=src and loadstring(src,"Axis login")
     if fn then fn()end
 end)
 if not ok then e.AxisRivalsQueuedRanJob=nil end
@@ -93,6 +129,11 @@ return function(context)
     function window:SetOpen(value)
         nativeSetOpen(self,value)
         syncMouse()
+        if not value and window.Items and window.Items.MainFrame then
+            task.delay(.25,function()
+                if not window.IsOpen and window.Items.MainFrame.Instance then window.Items.MainFrame.Instance.Visible=false end
+            end)
+        end
     end
     syncMouse()
     runService:BindToRenderStep("AxisRivalsMouseUnlock",Enum.RenderPriority.Camera.Value+1,syncMouse)
@@ -131,40 +172,68 @@ return function(context)
     local silent=combat:Section({Name="Silent Aim",Side=1})
     toggle(silent,"SilentAim","Enabled")
     slider(silent,"SilentAimFOV","FOV",20,500,5)
+    dropdown(silent,"SilentFOVMode","FOV mode",{"Center","Barrel"})
     toggle(silent,"ShowSilentFOV","Show FOV","SilentFOVColor")
     slider(silent,"HitChance","Hit chance %",1,100,1)
     dropdown(silent,"TargetPart","Target part",{"Head","HumanoidRootPart","UpperTorso","Closest"})
     toggle(silent,"TeamCheck","Team check")
     toggle(silent,"WallCheck","Wall check")
-    toggle(silent,"AvoidDeflect","Avoid katana deflect")
+    toggle(silent,"AvoidDeflect","Anti katana")
     toggle(silent,"RiotShieldCheck","Riot shield check")
     toggle(silent,"ShootingRangeDummies","Target range dummies")
 
-    local aim=combat:Section({Name="Aimbot & Trigger",Side=2})
-    toggle(aim,"Aimbot","Aimbot")
+    local trig=combat:Section({Name="Triggerbot",Side=1})
+    toggle(trig,"Triggerbot","Enabled")
+    slider(trig,"TriggerbotDelay","Trigger delay (ms)",0,300,10)
+
+    local aim=combat:Section({Name="Aimbot",Side=2})
+    toggle(aim,"Aimbot","Enabled")
     slider(aim,"AimbotFOV","Aimbot FOV",20,500,5)
+    dropdown(aim,"AimbotFOVMode","FOV mode",{"Center","Barrel"})
     toggle(aim,"ShowAimbotFOV","Show aimbot FOV","AimbotFOVColor")
     slider(aim,"AimbotSmooth","Smoothing",1,20,.5)
     toggle(aim,"AimbotAlways","Always aim")
     toggle(aim,"AimbotPrediction","Velocity prediction")
-    toggle(aim,"Triggerbot","Triggerbot")
-    slider(aim,"TriggerbotDelay","Trigger delay (ms)",0,300,10)
-    toggle(aim,"MeleeAura","Melee aura")
-    slider(aim,"MeleeRange","Melee range",4,20,1)
+
+    local hbox=combat:Section({Name="Hitbox Expander",Side=2})
+    toggle(hbox,"HitboxExpander","Enabled")
+    slider(hbox,"HitboxSize","Hitbox size",2,12,.5)
+
+    local meleeSec=combat:Section({Name="Melee Aura",Side=2})
+    toggle(meleeSec,"MeleeAura","Enabled")
+    slider(meleeSec,"MeleeRange","Melee range",4,20,1)
 
     local rage=window:Page({Name="Rage",Icon="134242818164054"})
-    local rbot=rage:Section({Name="Ragebot & Wallbang",Side=1})
-    toggle(rbot,"Ragebot","Ragebot")
+    local rbot=rage:Section({Name="Ragebot",Side=1})
+    toggle(rbot,"Ragebot","Enabled")
     dropdown(rbot,"RagePriority","Priority",{"Distance","Lowest Health","Crosshair"})
+    slider(rbot,"RageDistance","Max distance (studs)",20,1000,10)
     slider(rbot,"RageFireDelay","Fire delay (ms)",50,300,10)
     toggle(rbot,"BulletManipulation","Bullet manipulation")
     slider(rbot,"ManipulationRange","Manipulation range",4,24,1)
     toggle(rbot,"MagicBullet","Teleport kill (above/below)")
     dropdown(rbot,"TeleportMode","Teleport side",{"Above","Below"})
     slider(rbot,"TeleportOffset","Teleport offset",4,20,1)
-    toggle(rbot,"RapidFire","Rapid fire")
-    toggle(rbot,"NoRecoil","No recoil")
-    toggle(rbot,"NoSpread","No spread")
+    toggle(rbot,"AutoShoot","Automatic shoot")
+    toggle(rbot,"AutoReload","Auto reload")
+
+    local gexp=rage:Section({Name="Gun & Weapon Exploits",Side=2})
+    toggle(gexp,"NoRecoil","Recoil reduction")
+    slider(gexp,"RecoilReduction","Recoil reduction %",0,100,5)
+    toggle(gexp,"NoSpread","Remove spread")
+    toggle(gexp,"NoSway","No sway")
+    toggle(gexp,"AutomaticWeapon","Automatic fire")
+    toggle(gexp,"RapidFire","Fire cooldown override")
+    slider(gexp,"FireCooldownPct","Fire cooldown %",0,100,5)
+    toggle(gexp,"AimSpeedOverride","Aim speed override")
+    slider(gexp,"AimSpeedPct","Aim speed %",50,500,10)
+    toggle(gexp,"MeleeCooldownOverride","Melee cooldown override")
+    slider(gexp,"MeleeCooldownPct","Melee cooldown %",0,100,5)
+    toggle(gexp,"DashCooldownOverride","Dash cooldown override")
+    slider(gexp,"DashCooldownPct","Dash cooldown %",0,100,5)
+    toggle(gexp,"ExtendMeleeRange","Extend melee range")
+    slider(gexp,"MeleeRangeOverride","Melee range",5,20,1)
+
     local aa=rage:Section({Name="Anti-Aim & Exploits",Side=2})
     toggle(aa,"AntiAim","Anti-aim")
     dropdown(aa,"AntiAimMode","Mode",{"Spin","Jitter","Backwards"})
@@ -203,6 +272,7 @@ return function(context)
     toggle(chams,"HitSound","Hit sound")
     toggle(chams,"BulletTracers","Bullet tracers","BulletTracerColor")
     slider(chams,"BulletTracerTime","Tracer lifetime",.2,2,.1)
+    toggle(chams,"NoMuzzleFlash","No muzzle flash")
 
     local world=window:Page({Name="World",Icon="100033680381365"})
     local skySec=world:Section({Name="Sky & Lighting",Side=1})
@@ -241,6 +311,8 @@ return function(context)
     toggle(extra,"UnlockCosmetics","Unlock cosmetics")
     toggle(extra,"AutoRematch","Auto rematch")
     toggle(extra,"AutoPlayAgain","Auto play again")
+    toggle(extra,"AutoRespawn","Auto respawn")
+    toggle(extra,"AutoVote","Auto map vote")
     dropdown(extra,"SpoofDevice","Device spoofer",{"Off","PC","Mobile","Console","VR"})
     extra:Button({Name="Claim free rewards",Callback=function()context.ClaimRewards()end})
 
@@ -392,12 +464,15 @@ end
 }
 
 local config={
-    SilentAim=false,SilentAimFOV=160,ShowSilentFOV=false,SilentFOVColor=Color3.fromRGB(65,155,255),
+    SilentAim=false,SilentAimFOV=160,SilentFOVMode="Center",ShowSilentFOV=false,SilentFOVColor=Color3.fromRGB(65,155,255),
     HitChance=100,TargetPart="Head",TeamCheck=true,WallCheck=true,AvoidDeflect=true,RiotShieldCheck=true,ShootingRangeDummies=false,
-    Aimbot=false,AimbotFOV=140,ShowAimbotFOV=false,AimbotFOVColor=Color3.fromRGB(255,95,95),
-    AimbotSmooth=6,AimbotAlways=true,AimbotPrediction=true,Triggerbot=false,TriggerbotDelay=40,MeleeAura=false,MeleeRange=12,
-    Ragebot=false,RagePriority="Distance",RageFireDelay=120,BulletManipulation=false,ManipulationRange=14,
-    MagicBullet=false,TeleportMode="Above",TeleportOffset=8,RapidFire=false,NoRecoil=false,NoSpread=false,
+    Aimbot=false,AimbotFOV=140,AimbotFOVMode="Center",ShowAimbotFOV=false,AimbotFOVColor=Color3.fromRGB(255,95,95),
+    AimbotSmooth=6,AimbotAlways=true,AimbotPrediction=true,Triggerbot=false,TriggerbotDelay=40,MeleeAura=false,MeleeRange=12,HitboxExpander=false,HitboxSize=5,
+    Ragebot=false,RagePriority="Distance",RageDistance=250,RageFireDelay=120,BulletManipulation=false,ManipulationRange=14,
+    MagicBullet=false,TeleportMode="Above",TeleportOffset=8,RapidFire=false,FireCooldownPct=25,AutomaticWeapon=false,
+    AutoShoot=false,AutoReload=false,NoRecoil=false,RecoilReduction=100,NoSpread=false,NoSway=false,
+    AimSpeedOverride=false,AimSpeedPct=300,MeleeCooldownOverride=false,MeleeCooldownPct=25,
+    DashCooldownOverride=false,DashCooldownPct=25,ExtendMeleeRange=false,MeleeRangeOverride=10,
     AntiAim=false,AntiAimMode="Spin",SpinSpeed=28,JitterAngle=90,Desync=false,DesyncDepth=6,
     ServerVisualizer=false,ServerVisColor=Color3.fromRGB(0,170,255),FakeLag=false,FakeLagChoke=6,KnifeRage=false,
     PlayerESP=false,SkeletonESP=false,PlayerNames=false,PlayerHealth=false,PlayerDistance=false,WeaponESP=false,PlayerTracers=false,
@@ -410,7 +485,7 @@ local config={
     HandChams=false,HandChamsColor=Color3.fromRGB(255,255,255),HandChamsMaterial="ForceField",
     Crosshair=false,CrosshairColor=Color3.new(1,1,1),CrosshairSize=8,CrosshairGap=4,
     Hitmarker=false,HitmarkerColor=Color3.new(1,1,1),HitSound=false,
-    BulletTracers=false,BulletTracerColor=Color3.fromRGB(65,155,255),BulletTracerTime=.8,
+    BulletTracers=false,BulletTracerColor=Color3.fromRGB(65,155,255),BulletTracerTime=.8,NoMuzzleFlash=false,
     SpeedBoost=false,SpeedMultiplier=1.35,BunnyHop=false,InfiniteJump=false,JumpBoost=false,JumpPower=20,Fly=false,FlySpeed=60,NoClip=false,
     CameraFOV=false,CameraFOVValue=90,ThirdPerson=false,
     CustomSky=false,SkyPreset="Night",Fullbright=false,NoShadows=false,
@@ -420,24 +495,31 @@ local config={
     MobileActions=true,MobileActionScale=1,MobileActionX=82,MobileActionY=16,
     MobileSlot1="Silent aim",MobileSlot2="Aimbot",MobileSlot3="Speed boost",MobileSlot4="Third person",
     AntiFlash=true,UnlockCosmetics=false,
-    AutoRematch=false,AutoPlayAgain=false,SpoofDevice="Off",
+    AutoRematch=false,AutoPlayAgain=false,AutoRespawn=false,AutoVote=false,SpoofDevice="Off",
 }
 
 local state={
-    Alive=true,Connections={},Errors={},Target=nil,RageTarget=nil,Chams={},Esp={},
-    TriggerAt=0,MeleeAt=0,RageAt=0,RageFiring=false,ShotWindow=0,SpinYaw=0,JitterFlip=1,ChokeTick=0,
-    OriginalWalkSpeed=nil,OriginalFOV=nil,OriginalAutoRotate=nil,DesyncCF=nil,
-    FlyBV=nil,FlyBG=nil,CosmeticsDone=false,CosmeticsBackup=nil,
+    Alive=true,Connections={},Errors={},Target=nil,SilentTarget=nil,RageTarget=nil,Chams={},Esp={},
+    TriggerAt=0,MeleeAt=0,RageAt=0,AutoAt=0,ReloadAt=0,RespawnAt=0,RageFiring=false,InShot=false,ShotWindow=0,SpinYaw=0,JitterFlip=1,ChokeTick=0,
+    OriginalWalkSpeed=nil,OriginalFOV=nil,OriginalAutoRotate=nil,DesyncCF=nil,DesyncVel=nil,
+    FlyBV=nil,FlyBG=nil,CosmeticsDone=false,CosSignalsDone=false,VMHooked=false,CosmeticsBackup=nil,
     CameraCtrl=nil,FighterCtrl=nil,DuelCtrl=nil,EspDirty=false,ChamsDirty=false,FOVBound=false,
     HookedFighters=setmetatable({},{__mode="k"}),
     HandledDuels=setmetatable({},{__mode="k"}),
+    VotedDuels=setmetatable({},{__mode="k"}),
+    HitboxOrig=setmetatable({},{__mode="k"}),
+    CharCache=setmetatable({},{__mode="k"}),
     UtilMod=nil,OrigUtilRaycast=nil,OrigRepControls=nil,GunOrig={},
     VMOrig=setmetatable({},{__mode="k"}),LightOrig=nil,OrigCamZoom=nil,MobileGui=nil,
     OrigSky=nil,CustomSkyObj=nil,RainPart=nil,RainEmitter=nil,LastRain=0,
     Skins={},Emotes={},RealSkins={},RealEmotes={},PrevHealths={},
-    CosLib=nil,PDC=nil,EqMod=nil,VMMod=nil,ECMod=nil,ItemLib=nil,
-    OrigOwns=nil,OrigOwnsAny=nil,OrigVMGet=nil,OrigSelectCos=nil,OrigEquipEmote=nil,OrigUseEmote=nil,
-    ApplyingCos=false,LastSlow=0,LastVM=0,LastWorld=0,LastRageScan=0,HitUntil=0,JumpHum=nil,JumpConn=nil,
+    CosLib=nil,PDC=nil,EqMod=nil,VMMod=nil,ECMod=nil,ItemLib=nil,EnumLib=nil,UseItemRem=nil,
+    OrigOwns=nil,OrigOwnsAny=nil,OrigVMGet=nil,OrigSelectCos=nil,OrigEquipEmote=nil,OrigUseEmote=nil,OrigPDCGet=nil,FakeCosInv=nil,
+    ACNeutralized=false,IsMobile=input_service.TouchEnabled,
+    MuzzleAtt=nil,LastMuzzleScan=0,NoClipChar=nil,NoClipParts={},
+    PendingItem=nil,PendingShots=0,PendingAt=0,LastRawAmmo=nil,
+    ApplyingCos=false,LastSlow=0,LastVM=0,LastWorld=0,LastRageScan=0,LastSilentScan=0,HitUntil=0,JumpHum=nil,JumpConn=nil,
+    ManipTarget=nil,ManipOrigin=nil,ManipAt=0,MagicTarget=nil,MagicSyncedTarget=nil,
     ServerVis=nil,ServerVisBox=nil,WorldGuard=false,
 }
 
@@ -464,25 +546,94 @@ local function req_mod(inst)
     return ok and m or nil
 end
 
+local function get_char_parts(char)
+    if not char then return nil end
+    local cc=state.CharCache[char]
+    if cc and cc.Root and cc.Root.Parent==char and cc.Hum and cc.Hum.Parent==char then return cc end
+    cc={
+        Hum=char:FindFirstChildOfClass("Humanoid"),
+        Root=char:FindFirstChild("HumanoidRootPart"),
+        Head=char:FindFirstChild("Head"),
+        UpperTorso=char:FindFirstChild("UpperTorso"),
+        LowerTorso=char:FindFirstChild("LowerTorso"),
+        LeftUpperArm=char:FindFirstChild("LeftUpperArm"),LeftLowerArm=char:FindFirstChild("LeftLowerArm"),LeftHand=char:FindFirstChild("LeftHand"),
+        RightUpperArm=char:FindFirstChild("RightUpperArm"),RightLowerArm=char:FindFirstChild("RightLowerArm"),RightHand=char:FindFirstChild("RightHand"),
+        LeftUpperLeg=char:FindFirstChild("LeftUpperLeg"),LeftLowerLeg=char:FindFirstChild("LeftLowerLeg"),LeftFoot=char:FindFirstChild("LeftFoot"),
+        RightUpperLeg=char:FindFirstChild("RightUpperLeg"),RightLowerLeg=char:FindFirstChild("RightLowerLeg"),RightFoot=char:FindFirstChild("RightFoot"),
+    }
+    state.CharCache[char]=cc
+    return cc
+end
+
 local function local_char()return local_player.Character end
-local function local_root()local c=local_char()return c and c:FindFirstChild("HumanoidRootPart")end
-local function local_hum()local c=local_char()return c and c:FindFirstChildOfClass("Humanoid")end
+local function local_root()local c=local_char()local cc=get_char_parts(c)return cc and cc.Root end
+local function local_hum()local c=local_char()local cc=get_char_parts(c)return cc and cc.Hum end
+
+local function fighter_alive(f)
+    if not f or type(f.IsAlive)~="function"then return false end
+    local ok,v=pcall(f.IsAlive,f)
+    return ok and v==true
+end
+
+local function is_holding_gun(f)
+    local it=f and f.EquippedItem
+    return it and type(it.Info)=="table"and it.Info.Type=="Gun"
+end
+
+local function is_holding_melee(f)
+    local it=f and f.EquippedItem
+    return it and type(it.Info)=="table"and it.Info.Type=="Melee"
+end
+
+local function fighter_bool(f,key)
+    if not f or type(f.Get)~="function"then return false end
+    local ok,v=pcall(f.Get,f,key)
+    return ok and v==true
+end
+
+local function in_active_match()
+    local lf=state.FighterCtrl and state.FighterCtrl.LocalFighter
+    if lf and(fighter_bool(lf,"IsInDuel")or fighter_bool(lf,"IsInShootingRange"))then return true end
+    if local_player:GetAttribute("TeamID")~=nil then return true end
+    return false
+end
 
 local function is_enemy(player)
     if player==local_player then return false end
-    if not config.TeamCheck then return true end
+    local myEnv=local_player:GetAttribute("EnvironmentID")
+    if myEnv~=nil and player:GetAttribute("EnvironmentID")~=myEnv then return false end
+    local fMap=state.FighterCtrl and state.FighterCtrl._player_to_fighter
+    local myF=state.FighterCtrl and state.FighterCtrl.LocalFighter
+    local theirF=fMap and fMap[player]
+    if myF and fighter_bool(myF,"IsInDuel")then
+        if not theirF or not fighter_bool(theirF,"IsInDuel")then return false end
+    elseif myF and fighter_bool(myF,"IsInShootingRange")then
+        return false
+    elseif local_player:GetAttribute("TeamID")==nil then
+        return false
+    end
+    if theirF and(fighter_bool(theirF,"IsInLobby")or fighter_bool(theirF,"IsInShootingRange"))then return false end
     local mine,theirs=local_player:GetAttribute("TeamID"),player:GetAttribute("TeamID")
-    if mine~=nil and theirs~=nil then return mine~=theirs end
-    if local_player.Team and player.Team and local_player.Team==player.Team then return false end
+    if mine~=nil then
+        if theirs==nil then return false end
+        if not config.TeamCheck then return true end
+        return mine~=theirs
+    end
     return true
 end
 
-local function is_deflecting(char)
+local function is_deflecting(pl,char)
+    local f=state.FighterCtrl and state.FighterCtrl._player_to_fighter and state.FighterCtrl._player_to_fighter[pl]
+    local it=f and f.EquippedItem
+    if it and type(it.Info)=="table"and it.Info.DeflectDuration then
+        if type(it._deflect_cooldown)=="number"and tick()<it._deflect_cooldown-(it.Info.DeflectCooldown or 0)then return true end
+        if type(it.Get)=="function"then
+            local ok,fov=pcall(it.Get,it,"FOVOffset")
+            if ok and fov==5 then return true end
+        end
+    end
     if not char then return false end
     if char:GetAttribute("Deflecting")==true then return true end
-    for _,d in ipairs(char:GetChildren())do
-        if d.Name=="Deflecting"or d.Name=="DeflectEffect"then return true end
-    end
     return false
 end
 
@@ -527,15 +678,58 @@ end
 
 local DUMMY_NAMES={Dummy=true,["DPS Dummy"]=true}
 
+local function is_protected(pl,char,part)
+    if not char then return true end
+    local f=pl and state.FighterCtrl and state.FighterCtrl._player_to_fighter and state.FighterCtrl._player_to_fighter[pl]
+    if f then
+        if f._invincibility_visual then return true end
+        if type(f.Get)=="function"then
+            local ok,inv=pcall(f.Get,f,"IsInvincible")
+            if ok and inv then return true end
+        end
+        if f.Entity and type(f.Entity.Get)=="function"then
+            local ok,inv=pcall(f.Entity.Get,f.Entity,"IsInvincible")
+            if ok and inv then return true end
+        end
+    end
+    if char:FindFirstChildOfClass("ForceField")or char:FindFirstChild("ImmuneGui")then return true end
+    local head=char:FindFirstChild("Head")
+    if head and head:FindFirstChild("ImmuneGui")then return true end
+    if char:GetAttribute("IsImmune")==true or char:GetAttribute("IsInvincible")==true then return true end
+    if part and part.Material==Enum.Material.ForceField then return true end
+    return false
+end
+
 local function collect_targets(out)
-    for _,pl in ipairs(players:GetPlayers())do
-        if is_enemy(pl)and pl.Character then
-            local char=pl.Character
-            local hum=char:FindFirstChildOfClass("Humanoid")
-            local part=pick_part(char)
-            if hum and hum.Health>0 and part and not char:FindFirstChildOfClass("ForceField")then
-                if not(config.AvoidDeflect and is_deflecting(char))then
-                    out[#out+1]={Player=pl,Character=char,Part=part,Humanoid=hum}
+    local fMap=state.FighterCtrl and state.FighterCtrl._player_to_fighter
+    local myF=state.FighterCtrl and state.FighterCtrl.LocalFighter
+    local inDuel=myF and fighter_bool(myF,"IsInDuel")
+    local inRange=myF and fighter_bool(myF,"IsInShootingRange")
+    local myTeam=local_player:GetAttribute("TeamID")
+    local myEnv=local_player:GetAttribute("EnvironmentID")
+    if inDuel or(not inRange and myTeam~=nil)then
+        for _,pl in ipairs(players:GetPlayers())do
+            if pl~=local_player and pl.Character and(myEnv==nil or pl:GetAttribute("EnvironmentID")==myEnv)then
+                local f=fMap and fMap[pl]
+                local matchOk=true
+                if inDuel then matchOk=f~=nil and fighter_bool(f,"IsInDuel")and fighter_alive(f)
+                elseif myTeam~=nil then
+                    local tt=pl:GetAttribute("TeamID")
+                    matchOk=tt~=nil and(not config.TeamCheck or tt~=myTeam)and(not f or(not fighter_bool(f,"IsInLobby")and not fighter_bool(f,"IsInShootingRange")))
+                end
+                if matchOk and inDuel and config.TeamCheck and myTeam~=nil then
+                    local tt=pl:GetAttribute("TeamID")
+                    if tt~=nil and tt==myTeam then matchOk=false end
+                end
+                if matchOk then
+                    local char=pl.Character
+                    local hum=char:FindFirstChildOfClass("Humanoid")
+                    local part=pick_part(char)
+                    if hum and hum.Health>0 and part and not is_protected(pl,char,part)then
+                        if not(config.AvoidDeflect and is_deflecting(pl,char))then
+                            out[#out+1]={Player=pl,Character=char,Part=part,Humanoid=hum}
+                        end
+                    end
                 end
             end
         end
@@ -558,13 +752,39 @@ local function collect_targets(out)
     return out
 end
 
-local function get_target(fovRadius,wallCheck)
+local targetPool={}
+
+local function get_muzzle_screen(cam)
+    if not cam then return Vector2.zero end
+    local att=state.MuzzleAtt
+    local now=os.clock()
+    if(not att or not att.Parent)and now-state.LastMuzzleScan>=.25 then
+        state.LastMuzzleScan=now
+        att=nil
+        local vms=workspace:FindFirstChild("ViewModels")
+        local fp=vms and(vms:FindFirstChild("FirstPerson")or vms)
+        if fp then
+            for _,d in ipairs(fp:GetDescendants())do
+                if d.Name=="_muzzle"and d:IsA("Attachment")then att=d break end
+            end
+        end
+        state.MuzzleAtt=att
+    end
+    if att and att.Parent then
+        local scr,on=cam:WorldToViewportPoint(att.WorldPosition)
+        if on then return Vector2.new(scr.X,scr.Y)end
+    end
+    return cam.ViewportSize*.5
+end
+
+local function get_target(fovRadius,wallCheck,fovMode)
     local cam=workspace.CurrentCamera
     local myRoot=local_root()
     if not cam or not myRoot then return nil end
-    local center=cam.ViewportSize*.5
+    local center=fovMode=="Barrel"and get_muzzle_screen(cam)or(cam.ViewportSize*.5)
     local best,bestDist=nil,fovRadius
-    for _,t in ipairs(collect_targets({}))do
+    table.clear(targetPool)
+    for _,t in ipairs(collect_targets(targetPool))do
         local scr,on=cam:WorldToViewportPoint(t.Part.Position)
         if on then
             local d=(Vector2.new(scr.X,scr.Y)-center).Magnitude
@@ -583,31 +803,59 @@ end
 
 local function get_rage_target()
     local now=os.clock()
-    if now-state.LastRageScan<.08 then
+    local myRoot=local_root()
+    if now-state.LastRageScan<.06 then
         local t=state.RageTarget
-        if t and t.Part and t.Part.Parent and t.Humanoid and t.Humanoid.Health>0 then return t end
+        if t and t.Part and t.Part.Parent and t.Humanoid and t.Humanoid.Health>0 then
+            if config.RagePriority=="Distance"and myRoot and(t.Part.Position-myRoot.Position).Magnitude>config.RageDistance then
+                state.RageTarget=nil
+                return nil
+            end
+            return t
+        end
         return nil
     end
     state.LastRageScan=now
     local cam=workspace.CurrentCamera
-    local myRoot=local_root()
     if not cam or not myRoot then state.RageTarget=nil return nil end
     local center=cam.ViewportSize*.5
+    local camPos=cam.CFrame.Position
+    local maxDist=config.RagePriority=="Distance"and config.RageDistance or math.huge
     local best,bestScore=nil,math.huge
-    for _,t in ipairs(collect_targets({}))do
+    table.clear(targetPool)
+    local manipChecks=0
+    for _,t in ipairs(collect_targets(targetPool))do
         local dist=(t.Part.Position-myRoot.Position).Magnitude
-        local vis=config.MagicBullet or config.BulletManipulation or visible_to_camera(t.Part.Position,t.Character)
-        if vis then
-            local score=dist
-            if config.RagePriority=="Lowest Health"then
-                score=t.Humanoid.Health
-            elseif config.RagePriority=="Crosshair"then
-                local scr,on=cam:WorldToViewportPoint(t.Part.Position)
-                score=on and(Vector2.new(scr.X,scr.Y)-center).Magnitude or(1e6+dist)
+        if dist<=maxDist then
+            local okVis=config.MagicBullet
+            if not okVis then
+                if config.BulletManipulation then
+                    if manipChecks<3 then
+                        manipChecks+=1
+                        local manip=find_manip_origin(camPos,t.Part.Position,t.Character)
+                        if manip then
+                            okVis=true
+                            state.ManipTarget=t.Part
+                            state.ManipOrigin=manip
+                            state.ManipAt=now+.08
+                        end
+                    end
+                else
+                    okVis=visible_to_camera(t.Part.Position,t.Character)and(not config.RiotShieldCheck or not shield_blocks(t.Part.Position,camPos))
+                end
             end
-            if score<bestScore then
-                bestScore=score
-                best=t
+            if okVis then
+                local score=dist
+                if config.RagePriority=="Lowest Health"then
+                    score=t.Humanoid.Health
+                elseif config.RagePriority=="Crosshair"then
+                    local scr,on=cam:WorldToViewportPoint(t.Part.Position)
+                    score=on and(Vector2.new(scr.X,scr.Y)-center).Magnitude or(1e6+dist)
+                end
+                if score<bestScore then
+                    bestScore=score
+                    best=t
+                end
             end
         end
     end
@@ -649,15 +897,22 @@ local function spawn_tracer(fromPos,toPos)
     debris:AddItem(part,config.BulletTracerTime)
 end
 
-local function fighter_alive(f)
-    if not f or type(f.IsAlive)~="function"then return false end
-    local ok,v=pcall(f.IsAlive,f)
-    return ok and v==true
-end
-
-local function is_holding_gun(f)
-    local it=f and f.EquippedItem
-    return it and type(it.Info)=="table"and it.Info.Type=="Gun"
+local function fire_input(lf,isRage)
+    if not lf then
+        if isRage then state.RageFiring=false end
+        return
+    end
+    task.defer(function()
+        if not state.Alive then
+            if isRage then state.RageFiring=false end
+            return
+        end
+        pcall(lf.Input,lf,"StartShooting")
+        task.delay(.03,function()
+            if state.Alive then pcall(lf.Input,lf,"FinishShooting")end
+            if isRage then state.RageFiring=false end
+        end)
+    end)
 end
 
 local function hook_fighter(lf)
@@ -667,78 +922,282 @@ local function hook_fighter(lf)
     if type(orig)~="function"then return end
     state.HookedFighters[lf]=true
     lf.Input=function(self,action,...)
-        if state.Alive and action=="StartShooting"and fighter_alive(self)and is_holding_gun(self)then
+        if state.Alive and config.ExtendMeleeRange and(action=="StartShooting"or action=="StartAiming")and is_holding_melee(self)then
+            local myRoot=local_root()
+            if myRoot then
+                table.clear(targetPool)
+                local best,bestD=nil,config.MeleeRangeOverride+2
+                for _,t in ipairs(collect_targets(targetPool))do
+                    local d=(t.Part.Position-myRoot.Position).Magnitude
+                    if d<=bestD then best,bestD=t,d end
+                end
+                if best then task.defer(rage_melee,self,best,config.MeleeRangeOverride)end
+            end
+        end
+        if state.Alive and action=="StartShooting"and(config.SilentAim or config.BulletTracers)and is_holding_gun(self)then
             state.ShotWindow=os.clock()+.08
-            local root=local_root()
             local cam=workspace.CurrentCamera
-            local savedReal=state.DesyncCF
-            if(config.SilentAim or config.Ragebot)and(config.Ragebot or math.random(1,100)<=config.HitChance)then
-                local target=(config.Ragebot and state.RageTarget)or(config.Ragebot and get_rage_target()or get_target(config.SilentAimFOV,config.WallCheck))
-                if target and target.Part and target.Humanoid and target.Humanoid.Health>0 and cam then
+            if cam and config.SilentAim and math.random(1,100)<=config.HitChance then
+                local target=state.SilentTarget
+                if not target or not target.Part or not target.Part.Parent or not target.Humanoid or target.Humanoid.Health<=0 then
+                    local okT,t=pcall(get_target,config.SilentAimFOV,config.WallCheck,config.SilentFOVMode)
+                    target=okT and t or nil
+                end
+                if target and target.Part and target.Humanoid and target.Humanoid.Health>0 then
                     local oldCam=cam.CFrame
-                    if config.MagicBullet and root then
-                        local dy=config.TeleportMode=="Below"and -config.TeleportOffset or config.TeleportOffset
-                        local srvCF=CFrame.new(target.Part.Position+Vector3.new(0,dy,0))
-                        local oldRoot=root.CFrame
-                        root.CFrame=srvCF
-                        cam.CFrame=CFrame.lookAt(srvCF.Position,target.Part.Position)
-                        local r=table.pack(pcall(orig,self,action,...))
+                    local originPos=oldCam.Position
+                    if(target.Part.Position-originPos).Magnitude>.05 then
+                        cam.CFrame=CFrame.lookAt(originPos,target.Part.Position)
+                        local ok,res=pcall(orig,self,action,...)
                         cam.CFrame=oldCam
-                        root.CFrame=savedReal or oldRoot
-                        if r[1]and r[2]~=false and config.BulletTracers then task.defer(spawn_tracer,srvCF.Position,target.Part.Position)end
-                        if not r[1]then error(r[2],0)end
-                        return table.unpack(r,2,r.n)
-                    else
-                        if savedReal and root then root.CFrame=savedReal end
-                        cam.CFrame=CFrame.lookAt(oldCam.Position,target.Part.Position)
-                        local r=table.pack(pcall(orig,self,action,...))
-                        cam.CFrame=oldCam
-                        if r[1]and r[2]~=false and config.BulletTracers then task.defer(spawn_tracer,oldCam.Position,target.Part.Position)end
-                        if not r[1]then error(r[2],0)end
-                        return table.unpack(r,2,r.n)
+                        if ok and res~=false and config.BulletTracers then task.defer(spawn_tracer,originPos,target.Part.Position)end
+                        if not ok then error(res,0)end
+                        return res
                     end
                 end
             end
-            if savedReal and root then root.CFrame=savedReal end
-            local r=table.pack(pcall(orig,self,action,...))
-            if r[1]and r[2]~=false and config.BulletTracers and cam then
-                task.defer(spawn_tracer,cam.CFrame.Position,cam.CFrame.Position+cam.CFrame.LookVector*120)
+            if config.BulletTracers and cam then
+                local ok,res=pcall(orig,self,action,...)
+                if ok and res~=false then task.defer(spawn_tracer,cam.CFrame.Position,cam.CFrame.Position+cam.CFrame.LookVector*120)end
+                if not ok then error(res,0)end
+                return res
             end
-            if not r[1]then error(r[2],0)end
-            return table.unpack(r,2,r.n)
         end
         return orig(self,action,...)
     end
 end
 
-local function install_silent_aim()
-    if config.BulletManipulation and not state.OrigUtilRaycast then
-        if not state.UtilMod then
-            local mods=replicated:FindFirstChild("Modules")
-            state.UtilMod=req_mod(mods and mods:FindFirstChild("Utility"))
-        end
-        if state.UtilMod and type(state.UtilMod.Raycast)=="function"then
-            local orig=state.UtilMod.Raycast
-            state.OrigUtilRaycast=orig
-            state.UtilMod.Raycast=function(self,origin,targetPt,dist,filter,ftype,...)
-                if state.Alive and config.BulletManipulation and os.clock()<=state.ShotWindow and typeof(origin)=="Vector3"and typeof(targetPt)=="Vector3"and(not dist or dist>=25)then
-                    local lf=state.FighterCtrl and state.FighterCtrl.LocalFighter
-                    if fighter_alive(lf)and is_holding_gun(lf)and(config.SilentAim or config.Ragebot)then
-                        local target=(config.Ragebot and state.RageTarget)or(config.Ragebot and get_rage_target()or get_target(config.SilentAimFOV,config.WallCheck))
-                        if target and target.Part and target.Humanoid and target.Humanoid.Health>0 then
-                            local newOrigin=find_manip_origin(origin,target.Part.Position,target.Character)or origin
-                            return orig(self,newOrigin,target.Part.Position,math.max(dist or 1000,1000),filter,ftype,...)
-                        end
-                    end
-                end
-                return orig(self,origin,targetPt,dist,filter,ftype,...)
+local function encode_cf(cf)
+    local rx,ry,rz=cf:ToOrientation()
+    return {["\0"]=cf.X,["\1"]=cf.Y,["\2"]=cf.Z,["\3"]=rx,["\4"]=ry,["\5"]=rz}
+end
+
+local function ensure_use_item()
+    if not state.EnumLib then
+        local mods=replicated:FindFirstChild("Modules")
+        state.EnumLib=req_mod(mods and mods:FindFirstChild("EnumLibrary"))
+    end
+    if not state.UseItemRem or not state.UseItemRem.Parent then
+        local rems=replicated:FindFirstChild("Remotes")
+        local rep=rems and rems:FindFirstChild("Replication")
+        local f=rep and rep:FindFirstChild("Fighter")
+        state.UseItemRem=f and f:FindFirstChild("UseItem") or nil
+    end
+    return state.EnumLib,state.UseItemRem
+end
+
+local surface_params=RaycastParams.new()
+surface_params.FilterType=Enum.RaycastFilterType.Include
+surface_params.IgnoreWater=true
+
+local function get_surface_obj_pos(originPos,part,targetPos)
+    surface_params.FilterDescendantsInstances={part}
+    local hit=workspace:Raycast(originPos,targetPos-originPos,surface_params)
+    if hit then
+        local osPos=part.CFrame:PointToObjectSpace(hit.Position)
+        if osPos~=Vector3.zero then return hit.Position,osPos end
+    end
+    local surf=part:GetClosestPointOnSurface(originPos)
+    local osPos=part.CFrame:PointToObjectSpace(surf)
+    if osPos==Vector3.zero then osPos=Vector3.new(0,0,.01)end
+    return surf,osPos
+end
+
+local function pick_hit_part(char,lf,fallback)
+    if not char then return fallback end
+    local item=lf and lf.EquippedItem
+    local small=item and item.Name=="Sniper"
+    local isBody=config.TargetPart=="HumanoidRootPart"or config.TargetPart=="UpperTorso"
+    if small then
+        local p=char:FindFirstChild(isBody and"HitboxBodySmall"or"HitboxHeadSmall")or char:FindFirstChild("HitboxHeadSmall")
+        if p then return p end
+    end
+    local p=char:FindFirstChild(isBody and"HitboxBody"or"HitboxHead")or char:FindFirstChild("HitboxHead")
+    return p or fallback
+end
+
+local function rage_shoot(lf,target)
+    local el,rem=ensure_use_item()
+    local cam=workspace.CurrentCamera
+    local item=lf and lf.EquippedItem
+    if not el or not rem or not cam or not item or not target or not target.Part then return false end
+    local hitPart=pick_hit_part(target.Character,lf,target.Part)
+    if not hitPart or not hitPart.Parent then return false end
+    local oid=item.Data and item.Data.ObjectID or(type(item.Get)=="function"and select(2,pcall(item.Get,item,"ObjectID")))
+    local act=type(el.ToEnum)=="function"and el:ToEnum("StartShooting")
+    if not oid or not act then return false end
+    local now=os.clock()
+    local okA,ammo=pcall(item.Get,item,"Ammo")
+    if okA and type(ammo)=="number"and ammo<=0 then return false end
+    local targetPos=hitPart.Position
+    local originPos=cam.CFrame.Position
+    local root=local_root()
+    if config.MagicBullet then
+        if state.MagicSyncedTarget~=target.Character then return false end
+        local sign=config.TeleportMode=="Below"and -1 or 1
+        local dy=sign*config.TeleportOffset
+        local myChar=local_char()
+        ray_params.FilterDescendantsInstances=myChar and{cam,myChar}or{cam}
+        local chosen=targetPos+Vector3.new(.05,dy,.05)
+        for _,scale in ipairs({1,.5,.25})do
+            local cand=targetPos+Vector3.new(.05,dy*scale,.05)
+            local blk=workspace:Raycast(cand,targetPos-cand,ray_params)
+            if not blk or blk.Instance:IsDescendantOf(target.Character)then
+                chosen=cand
+                break
             end
         end
+        originPos=chosen
+        if root then
+            if not state.DesyncCF then
+                state.DesyncCF=root.CFrame
+                state.DesyncVel=root.AssemblyLinearVelocity
+            end
+            root.AssemblyLinearVelocity=Vector3.zero
+            root.AssemblyAngularVelocity=Vector3.zero
+            root.CFrame=CFrame.new(originPos)
+        end
+    elseif config.BulletManipulation then
+        local manip=nil
+        if state.ManipTarget==target.Part and now<=state.ManipAt and state.ManipOrigin then
+            manip=state.ManipOrigin
+        else
+            manip=find_manip_origin(originPos,targetPos,target.Character)
+        end
+        if manip and(manip-originPos).Magnitude<=6 then
+            originPos=manip
+        end
     end
-    if not state.FighterCtrl then
-        local ps=local_player:FindFirstChild("PlayerScripts")
-        local ctrls=ps and ps:FindFirstChild("Controllers")
-        state.FighterCtrl=req_mod(ctrls and ctrls:FindFirstChild("FighterController"))
+    if(targetPos-originPos).Magnitude<.05 then return false end
+    local hitPos,objPos=get_surface_obj_pos(originPos,hitPart,targetPos)
+    local originCF=CFrame.lookAt(originPos,hitPos)
+    local hitCF=CFrame.new(hitPos)
+    local inner={
+        ["\0"]=encode_cf(originCF),
+        ["\1"]=encode_cf(hitCF),
+        ["\2"]=hitPart,
+        ["\3"]=encode_cf(CFrame.new(objPos)),
+        ["\4"]=item.Name=="Revolver"or nil,
+    }
+    local isRay=item.Info and item.Info.IsRaycast
+    local payload=isRay and{["\1"]=inner,["\2"]=true}or{["\1"]=inner}
+    state.ShotWindow=now+.08
+    state.PendingShots+=1
+    state.PendingAt=now+.22
+    local ok=pcall(rem.FireServer,rem,oid,act,payload,nil)
+    if ok and config.BulletTracers then task.defer(spawn_tracer,originPos,hitPos)end
+    return ok
+end
+
+local function rage_melee(lf,target,rangeOverride)
+    local el,rem=ensure_use_item()
+    local cam=workspace.CurrentCamera
+    local item=lf and lf.EquippedItem
+    if not el or not rem or not cam or not item or not target or not target.Part then return false end
+    local hitPart=pick_hit_part(target.Character,lf,target.Part)
+    if not hitPart or not hitPart.Parent then return false end
+    local oid=item.Data and item.Data.ObjectID or(type(item.Get)=="function"and select(2,pcall(item.Get,item,"ObjectID")))
+    if not oid then return false end
+    local isKnife=item.Name=="Knife"
+    local act=type(el.ToEnum)=="function"and el:ToEnum(isKnife and"StartAiming"or"StartShooting")
+    local anim=type(el.ToEnum)=="function"and(isKnife and(el:ToEnum("HeavyAttackAnimation1")or el:ToEnum("HeavyAttack1"))or(el:ToEnum("AttackAnimation1")or el:ToEnum("Attack1")))
+    if not act or not anim then return false end
+    local targetPos=hitPart.Position
+    local root=local_root()
+    local maxRange=(rangeOverride or(item.Info and item.Info.Range)or 12)+2
+    local originPos=root and root.Position or cam.CFrame.Position
+    if config.MagicBullet and not rangeOverride then
+        local dy=config.TeleportMode=="Below"and -3.85 or .7
+        originPos=targetPos+Vector3.new(.05,dy,.05)
+        if root then
+            if not state.DesyncCF then
+                state.DesyncCF=root.CFrame
+                state.DesyncVel=root.AssemblyLinearVelocity
+            end
+            root.AssemblyLinearVelocity=Vector3.zero
+            root.AssemblyAngularVelocity=Vector3.zero
+            root.CFrame=CFrame.new(originPos)
+        end
+    elseif(targetPos-originPos).Magnitude>maxRange then
+        return false
+    end
+    local hitPos,objPos=get_surface_obj_pos(originPos,hitPart,targetPos)
+    local originCF=CFrame.lookAt(originPos,hitPos)
+    local hitCF=CFrame.new(hitPos)
+    local payload={
+        ["\1"]={
+            ["\0"]=encode_cf(originCF),
+            ["\1"]=encode_cf(hitCF),
+            ["\2"]=hitPart,
+            ["\3"]=encode_cf(CFrame.new(objPos)),
+        },
+        ["\2"]=anim,
+    }
+    state.ShotWindow=os.clock()+.08
+    return pcall(rem.FireServer,rem,oid,act,payload,nil)
+end
+
+local function try_auto_reload(lf,now)
+    if not config.AutoReload or now<state.ReloadAt or not fighter_alive(lf)or not is_holding_gun(lf)then return end
+    local item=lf.EquippedItem
+    if item._reload_cooldown and tick()<item._reload_cooldown then return end
+    local okA,ammo=pcall(item.Get,item,"Ammo")
+    if not okA or type(ammo)~="number"or ammo>0 then return end
+    local okR,res=pcall(item.Get,item,"AmmoReserve")
+    if okR and type(res)=="number"and res<=0 then return end
+    state.ReloadAt=now+1.2
+    pcall(lf.Input,lf,"StartReloading")
+end
+
+local function init_modules()
+    local mods=replicated:FindFirstChild("Modules")
+    local ps=local_player:FindFirstChild("PlayerScripts")
+    local ctrls=ps and ps:FindFirstChild("Controllers")
+    if mods then
+        state.UtilMod=state.UtilMod or req_mod(mods:FindFirstChild("Utility"))
+        state.ItemLib=state.ItemLib or req_mod(mods:FindFirstChild("ItemLibrary"))
+        state.CosLib=state.CosLib or req_mod(mods:FindFirstChild("CosmeticLibrary"))
+        state.EnumLib=state.EnumLib or req_mod(mods:FindFirstChild("EnumLibrary"))
+    end
+    if ctrls then
+        state.FighterCtrl=state.FighterCtrl or req_mod(ctrls:FindFirstChild("FighterController"))
+        state.CameraCtrl=state.CameraCtrl or req_mod(ctrls:FindFirstChild("CameraController"))
+        state.DuelCtrl=state.DuelCtrl or req_mod(ctrls:FindFirstChild("DuelController"))
+        state.PDC=state.PDC or req_mod(ctrls:FindFirstChild("PlayerDataController"))
+        state.ECMod=state.ECMod or req_mod(ctrls:FindFirstChild("EmoteController"))
+    end
+    if state.Alive and config.UnlockCosmetics then task.defer(unlock_cosmetics,true)end
+    if state.Alive and(config.SilentAim or config.AutoShoot or config.ExtendMeleeRange)and state.FighterCtrl and state.FighterCtrl.LocalFighter then
+        hook_fighter(state.FighterCtrl.LocalFighter)
+    end
+end
+
+local function install_silent_aim()
+    if config.BulletManipulation and not state.OrigUtilRaycast and state.UtilMod and type(state.UtilMod.Raycast)=="function"then
+        local orig=state.UtilMod.Raycast
+        state.OrigUtilRaycast=orig
+        state.UtilMod.Raycast=function(self,origin,targetPt,dist,filter,ftype,...)
+            local now=os.clock()
+            if state.Alive and config.BulletManipulation and now<=state.ShotWindow and typeof(origin)=="Vector3"and typeof(targetPt)=="Vector3"and(not dist or dist>=25)then
+                local lf=state.FighterCtrl and state.FighterCtrl.LocalFighter
+                if fighter_alive(lf)and is_holding_gun(lf)and(config.SilentAim or config.Ragebot)then
+                    local target=config.Ragebot and(state.RageTarget or get_rage_target())or(state.SilentTarget or get_target(config.SilentAimFOV,config.WallCheck,config.SilentFOVMode))
+                    if target and target.Part and target.Humanoid and target.Humanoid.Health>0 then
+                        local newOrigin=origin
+                        if state.ManipTarget==target.Part and now<=state.ManipAt and state.ManipOrigin then
+                            newOrigin=state.ManipOrigin
+                        else
+                            newOrigin=find_manip_origin(origin,target.Part.Position,target.Character)or origin
+                            state.ManipTarget=target.Part
+                            state.ManipOrigin=newOrigin
+                            state.ManipAt=state.ShotWindow
+                        end
+                        return orig(self,newOrigin,target.Part.Position,math.max(dist or 1000,1000),filter,ftype,...)
+                    end
+                end
+            end
+            return orig(self,origin,targetPt,dist,filter,ftype,...)
+        end
     end
     if state.FighterCtrl and state.FighterCtrl.LocalFighter then
         hook_fighter(state.FighterCtrl.LocalFighter)
@@ -839,18 +1298,26 @@ end
 local function render_visuals()
     if state.DesyncCF then
         local r=local_root()
-        if r then r.CFrame=state.DesyncCF end
+        if r then
+            r.CFrame=state.DesyncCF
+            if state.DesyncVel then r.AssemblyLinearVelocity=state.DesyncVel end
+        end
         state.DesyncCF=nil
+        state.DesyncVel=nil
     end
     local cam=workspace.CurrentCamera
     local myRoot=local_root()
     silentCircle.Visible=config.ShowSilentFOV and config.SilentAim
     if silentCircle.Visible then
+        local sp=config.SilentFOVMode=="Barrel"and cam and get_muzzle_screen(cam)
+        silentCircle.Position=sp and UDim2.fromOffset(sp.X,sp.Y)or UDim2.fromScale(.5,.5)
         silentCircle.Size=UDim2.fromOffset(config.SilentAimFOV*2,config.SilentAimFOV*2)
         silentStroke.Color=config.SilentFOVColor
     end
     aimbotCircle.Visible=config.ShowAimbotFOV and config.Aimbot
     if aimbotCircle.Visible then
+        local ap=config.AimbotFOVMode=="Barrel"and cam and get_muzzle_screen(cam)
+        aimbotCircle.Position=ap and UDim2.fromOffset(ap.X,ap.Y)or UDim2.fromScale(.5,.5)
         aimbotCircle.Size=UDim2.fromOffset(config.AimbotFOV*2,config.AimbotFOV*2)
         aimbotStroke.Color=config.AimbotFOVColor
     end
@@ -879,13 +1346,29 @@ local function render_visuals()
         return
     end
     local seen={}
+    local fMap=state.FighterCtrl and state.FighterCtrl._player_to_fighter
+    local myF=state.FighterCtrl and state.FighterCtrl.LocalFighter
+    local myInDuel=myF and fighter_bool(myF,"IsInDuel")
+    local myInRange=myF and fighter_bool(myF,"IsInShootingRange")
+    local myTeam=local_player:GetAttribute("TeamID")
     for _,pl in ipairs(players:GetPlayers())do
         if pl~=local_player then
             seen[pl]=true
-            local enemy=is_enemy(pl)
+            local enemy=false
+            local theirF=fMap and fMap[pl]
+            if myInDuel then
+                if theirF and fighter_bool(theirF,"IsInDuel")then
+                    local tt=pl:GetAttribute("TeamID")
+                    enemy=not config.TeamCheck or myTeam==nil or tt==nil or tt~=myTeam
+                end
+            elseif not myInRange and myTeam~=nil then
+                local tt=pl:GetAttribute("TeamID")
+                enemy=tt~=nil and(not config.TeamCheck or tt~=myTeam)
+            end
             local char=pl.Character
-            local hum=char and char:FindFirstChildOfClass("Humanoid")
-            local root=char and char:FindFirstChild("HumanoidRootPart")
+            local cc=get_char_parts(char)
+            local hum=cc and cc.Hum
+            local root=cc and cc.Root
             if enemy and hum then
                 local prev=state.PrevHealths[pl]
                 if prev and hum.Health<prev and os.clock()<=state.ShotWindow+.35 then
@@ -901,7 +1384,7 @@ local function render_visuals()
             local inRange=show and dist<=config.ESPDistance
             local entry=state.Esp[pl]
             if anyEsp and inRange then
-                local head=char:FindFirstChild("Head")
+                local head=cc.Head
                 local topPos=(head and head.Position or root.Position)+Vector3.new(0,1.2,0)
                 local botPos=root.Position-Vector3.new(0,2.8,0)
                 local top2,onTop=cam:WorldToViewportPoint(topPos)
@@ -968,7 +1451,7 @@ local function render_visuals()
                     for i,pair in ipairs(BONES)do
                         local ln=entry.Skel[i]
                         if config.SkeletonESP then
-                            local p1,p2=char:FindFirstChild(pair[1]),char:FindFirstChild(pair[2])
+                            local p1,p2=cc[pair[1]],cc[pair[2]]
                             if p1 and p2 then
                                 local s1,on1=cam:WorldToViewportPoint(p1.Position)
                                 local s2,on2=cam:WorldToViewportPoint(p2.Position)
@@ -1039,7 +1522,7 @@ end
 local function apply_vm_chams()
     if not(config.GunChams or config.HandChams)then
         if next(state.VMOrig)then restore_vm_chams()end
-        return
+        if not config.NoMuzzleFlash then return end
     end
     local vms=workspace:FindFirstChild("ViewModels")
     if not vms then return end
@@ -1047,7 +1530,10 @@ local function apply_vm_chams()
     local handMat=Enum.Material[config.HandChamsMaterial]or Enum.Material.ForceField
     for _,vm in ipairs(vms:GetChildren())do
         for _,d in ipairs(vm:GetDescendants())do
-            if d:IsA("BasePart")and d.Transparency<1 then
+            if config.NoMuzzleFlash and(d:IsA("ParticleEmitter")or d:IsA("PointLight")or d:IsA("SpotLight"))and d.Parent and d.Parent.Name=="_muzzle"then
+                d.Enabled=false
+            end
+            if(config.GunChams or config.HandChams)and d:IsA("BasePart")and d.Transparency<1 then
                 local low=d.Name:lower()
                 local isHand=low:find("arm")or low:find("hand")or low:find("sleeve")or low:find("glove")
                 local use=isHand and config.HandChams or(not isHand and config.GunChams)
@@ -1176,11 +1662,6 @@ local function sync_fov_bind()
 end
 
 local function apply_third_person()
-    if not state.CameraCtrl then
-        local ps=local_player:FindFirstChild("PlayerScripts")
-        local ctrls=ps and ps:FindFirstChild("Controllers")
-        state.CameraCtrl=req_mod(ctrls and ctrls:FindFirstChild("CameraController"))
-    end
     local cc=state.CameraCtrl
     if cc then
         if type(cc.SetThirdPersonOverride)=="function"then
@@ -1222,8 +1703,18 @@ local function update_server_vis(cf)
     state.ServerVis.CFrame=cf
 end
 
+local function valid_magic_target(t)
+    if not t or not t.Part or not t.Part.Parent or not t.Humanoid or t.Humanoid.Health<=0 then return false end
+    if t.Player then
+        local myEnv=local_player:GetAttribute("EnvironmentID")
+        if myEnv~=nil and t.Player:GetAttribute("EnvironmentID")~=myEnv then return false end
+    end
+    return not is_protected(t.Player,t.Character,t.Part)and not(config.AvoidDeflect and is_deflecting(t.Player,t.Character))
+end
+
 local function step_movement(dt)
-    if (config.GunChams or config.HandChams)and os.clock()-state.LastVM>.15 then
+    local vmInterval=state.IsMobile and .35 or .2
+    if (config.GunChams or config.HandChams or config.NoMuzzleFlash)and os.clock()-state.LastVM>vmInterval then
         state.LastVM=os.clock()
         pcall(apply_vm_chams)
     end
@@ -1273,9 +1764,20 @@ local function step_movement(dt)
         end)
     end
     if config.NoClip then
-        for _,p in ipairs(char:GetDescendants())do
-            if p:IsA("BasePart")and p.CanCollide then p.CanCollide=false end
+        if state.NoClipChar~=char then
+            state.NoClipChar=char
+            local pts={}
+            for _,p in ipairs(char:GetDescendants())do
+                if p:IsA("BasePart")then pts[#pts+1]=p end
+            end
+            state.NoClipParts=pts
         end
+        for _,p in ipairs(state.NoClipParts)do
+            if p.Parent and p.CanCollide then p.CanCollide=false end
+        end
+    elseif state.NoClipChar then
+        state.NoClipChar=nil
+        table.clear(state.NoClipParts)
     end
     if config.Fly then
         if not state.FlyBV or state.FlyBV.Parent~=root then
@@ -1326,25 +1828,59 @@ local function step_movement(dt)
         pcall(function()network_client:SetOutgoingKBPSLimit(0)end)
     end
     local srvCF=nil
-    if config.MagicBullet and not config.Fly and hum.Health>0 then
-        local target=state.RageTarget or get_rage_target()
+    if config.Ragebot and config.MagicBullet and not config.Fly and hum.Health>0 and in_active_match()then
+        local target=valid_magic_target(state.MagicTarget)and state.MagicTarget or(valid_magic_target(state.RageTarget)and state.RageTarget)or get_rage_target()
+        state.MagicTarget=target
         if target and target.Part then
-            local dy=config.TeleportMode=="Below"and -config.TeleportOffset or config.TeleportOffset
+            local sign=config.TeleportMode=="Below"and -1 or 1
+            local dy=sign*config.TeleportOffset
+            local tpos=target.Part.Position
+            local chosen=tpos+Vector3.new(.05,dy,.05)
+            local cam=workspace.CurrentCamera
+            ray_params.FilterDescendantsInstances=cam and{cam,char}or{char}
+            for _,scale in ipairs({1,.5,.25})do
+                local cand=tpos+Vector3.new(.05,dy*scale,.05)
+                local blk=workspace:Raycast(cand,tpos-cand,ray_params)
+                if not blk or blk.Instance:IsDescendantOf(target.Character)then
+                    chosen=cand
+                    break
+                end
+            end
             state.DesyncCF=root.CFrame
-            srvCF=CFrame.new(target.Part.Position+Vector3.new(0,dy,0))
+            state.DesyncVel=root.AssemblyLinearVelocity
+            srvCF=CFrame.new(chosen)
+            root.AssemblyLinearVelocity=Vector3.zero
+            root.AssemblyAngularVelocity=Vector3.zero
             root.CFrame=srvCF
+            state.MagicSyncedTarget=target.Character
+        else
+            state.MagicSyncedTarget=nil
         end
-    elseif config.Desync and not config.Fly and hum.Health>0 then
+    elseif config.Desync and not config.Fly and hum.Health>0 and in_active_match()then
+        state.MagicTarget=nil
+        state.MagicSyncedTarget=nil
         state.DesyncCF=root.CFrame
+        state.DesyncVel=root.AssemblyLinearVelocity
         srvCF=state.DesyncCF*CFrame.new(0,-config.DesyncDepth,0)
+        root.AssemblyLinearVelocity=Vector3.zero
+        root.AssemblyAngularVelocity=Vector3.zero
         root.CFrame=srvCF
     end
     update_server_vis(srvCF)
 end
 
-local RECOIL_KEYS={ShootRecoil=0,ShootCameraDisplacementRecoil=Vector2.zero,ShootCameraDisplacementRecoilWhileAiming=Vector2.zero}
 local SPREAD_KEYS={ShootSpread=0,QuickShotSpread=0,ShootSpreadPerVelocityUnit=0,ShootSpreadPerVelocityLimit=0}
-local RAPID_KEYS={ShootCooldown=.03,BurstCooldown=.02,QuickShotCooldown=.03,AttackCooldown=.05}
+
+local function set_gun_field(info,orig,k,on,val)
+    if info[k]==nil and orig[k]==nil then return end
+    if on then
+        if orig[k]==nil then orig[k]=info[k]end
+        info[k]=val(orig[k])
+    elseif orig[k]~=nil then
+        info[k]=orig[k]
+        orig[k]=nil
+    end
+end
 
 local function apply_gun_mods()
     if not state.ItemLib then
@@ -1353,42 +1889,61 @@ local function apply_gun_mods()
     end
     local items=state.ItemLib and state.ItemLib.Items
     if not items then return end
+    local recMul=math.clamp(1-(config.RecoilReduction or 100)/100,0,1)
+    local fireMul=math.clamp((config.FireCooldownPct or 25)/100,0,1)
+    local aimMul=math.clamp((config.AimSpeedPct or 300)/100,.5,5)
+    local meleeMul=math.clamp((config.MeleeCooldownPct or 25)/100,0,1)
+    local dashMul=math.clamp((config.DashCooldownPct or 25)/100,0,1)
     for _,info in pairs(items)do
         if type(info)=="table"and(info.Type=="Gun"or info.Type=="Melee")then
             local orig=state.GunOrig[info]or{}
             state.GunOrig[info]=orig
-            for keys,on in pairs({[RECOIL_KEYS]=config.NoRecoil,[SPREAD_KEYS]=config.NoSpread,[RAPID_KEYS]=config.RapidFire})do
-                for k,v in pairs(keys)do
-                    if info[k]~=nil or orig[k]~=nil then
-                        if on then
-                            if orig[k]==nil then orig[k]=info[k]end
-                            info[k]=v
-                        elseif orig[k]~=nil then
-                            info[k]=orig[k]
-                            orig[k]=nil
-                        end
-                    end
-                end
+            for _,k in ipairs({"ShootRecoil","ShootCameraDisplacementRecoil","ShootCameraDisplacementRecoilWhileAiming"})do
+                set_gun_field(info,orig,k,config.NoRecoil,function(o)return(type(o)=="number"or typeof(o)=="Vector2")and o*recMul or o end)
+            end
+            for k,v in pairs(SPREAD_KEYS)do
+                set_gun_field(info,orig,k,config.NoSpread,function()return v end)
+            end
+            for _,k in ipairs({"ShootCooldown","BurstCooldown","QuickShotCooldown"})do
+                set_gun_field(info,orig,k,config.RapidFire,function(o)return type(o)=="number"and o*fireMul or o end)
+            end
+            set_gun_field(info,orig,"InputSpammingEnabled",config.AutomaticWeapon,function(o)
+                local t=type(o)=="table"and table.clone(o)or{}
+                t.StartShooting=0 t.StartReloading=0
+                return t
+            end)
+            set_gun_field(info,orig,"AimSpeed",config.AimSpeedOverride,function(o)return type(o)=="number"and o*aimMul or o end)
+            set_gun_field(info,orig,"AttackCooldown",config.MeleeCooldownOverride,function(o)return type(o)=="number"and o*meleeMul or o end)
+            set_gun_field(info,orig,"DashCooldown",config.DashCooldownOverride,function(o)return type(o)=="number"and o*dashMul or o end)
+            if info.Type=="Melee"then
+                set_gun_field(info,orig,"Range",config.ExtendMeleeRange,function()return config.MeleeRangeOverride end)
             end
         end
     end
 end
 
 local function step_duel()
-    if not(config.AutoRematch or config.AutoPlayAgain)then return end
-    if not state.DuelCtrl then
-        local ps=local_player:FindFirstChild("PlayerScripts")
-        local ctrls=ps and ps:FindFirstChild("Controllers")
-        state.DuelCtrl=req_mod(ctrls and ctrls:FindFirstChild("DuelController"))
+    local rems=replicated:FindFirstChild("Remotes")
+    local duels=rems and rems:FindFirstChild("Duels")
+    if config.AutoRespawn and duels and duels:FindFirstChild("RespawnNow")then
+        local lf=state.FighterCtrl and state.FighterCtrl.LocalFighter
+        if lf and fighter_bool(lf,"IsInDuel")and not fighter_alive(lf)and os.clock()>=state.RespawnAt then
+            state.RespawnAt=os.clock()+1
+            pcall(function()duels.RespawnNow:FireServer()end)
+        end
     end
     local d=state.DuelCtrl and state.DuelCtrl.CurrentObject
-    if not d or state.HandledDuels[d]then return end
+    if not d then return end
+    if config.AutoVote and not state.VotedDuels[d]and duels and duels:FindFirstChild("Vote")then
+        state.VotedDuels[d]=true
+        pcall(function()duels.Vote:FireServer("Random")end)
+    end
+    if not(config.AutoRematch or config.AutoPlayAgain)or state.HandledDuels[d]then return end
     local ok,avail=pcall(d.Get,d,"RematchAvailable")
     if not ok or avail==nil then return end
     state.HandledDuels[d]=true
-    local rems=replicated:FindFirstChild("Remotes")
-    if config.AutoRematch and rems and rems:FindFirstChild("Duels")and rems.Duels:FindFirstChild("Rematch")then
-        pcall(function()rems.Duels.Rematch:FireServer()end)
+    if config.AutoRematch and duels and duels:FindFirstChild("Rematch")then
+        pcall(function()duels.Rematch:FireServer()end)
     end
     if config.AutoPlayAgain and rems and rems:FindFirstChild("Matchmaking")and rems.Matchmaking:FindFirstChild("PlayAgain")then
         task.delay(config.AutoRematch and 8 or 2,function()
@@ -1399,91 +1954,167 @@ local function step_duel()
     end
 end
 
+local function can_fire_gun(lf)
+    if not fighter_alive(lf)or not is_holding_gun(lf)then return false end
+    local item=lf.EquippedItem
+    local tNow=tick()
+    if not config.RapidFire and item._shoot_cooldown and tNow<item._shoot_cooldown then return false end
+    if item._reload_cooldown and tNow<item._reload_cooldown then return false end
+    if item._is_input_queueing then return false end
+    if type(item.IsEquipping)=="function"then
+        local okE,eq=pcall(item.IsEquipping,item)
+        if okE and eq then return false end
+    end
+    if type(item.Get)=="function"then
+        local okA,ammo=pcall(item.Get,item,"Ammo")
+        if okA and type(ammo)=="number"and ammo<=0 then return false end
+    end
+    return true
+end
+
+local function can_attack_melee(lf)
+    if not fighter_alive(lf)or not is_holding_melee(lf)then return false end
+    local item=lf.EquippedItem
+    local tNow=tick()
+    if not config.MeleeCooldownOverride and item._attack_cooldown and tNow<item._attack_cooldown then return false end
+    if item._is_input_queueing then return false end
+    if type(item.IsEquipping)=="function"then
+        local okE,eq=pcall(item.IsEquipping,item)
+        if okE and eq then return false end
+    end
+    return true
+end
+
+local function restore_hitboxes()
+    for part,orig in pairs(state.HitboxOrig)do
+        if part and part.Parent then
+            pcall(function()part.Size=orig.Size part.Transparency=orig.Transparency part.CanCollide=orig.CanCollide end)
+        end
+        state.HitboxOrig[part]=nil
+    end
+end
+
+local function step_hitboxes()
+    if not config.HitboxExpander then
+        if next(state.HitboxOrig)then restore_hitboxes()end
+        return
+    end
+    local sz=Vector3.new(config.HitboxSize,config.HitboxSize,config.HitboxSize)
+    for _,pl in ipairs(players:GetPlayers())do
+        if is_enemy(pl)and pl.Character then
+            for _,hname in ipairs({"HitboxHead","HitboxHeadSmall","Head"})do
+                local p=pl.Character:FindFirstChild(hname)
+                if p and p:IsA("BasePart")then
+                    if not state.HitboxOrig[p]then state.HitboxOrig[p]={Size=p.Size,Transparency=p.Transparency,CanCollide=p.CanCollide}end
+                    p.Size=sz p.CanCollide=false
+                end
+            end
+        end
+    end
+end
+
+local function step_ragebot(now)
+    if not config.Ragebot then
+        if not config.MagicBullet then state.RageTarget=nil end
+        state.RageFiring=false
+        return
+    end
+    if(state.UI and state.UI.Window and state.UI.Window.IsOpen)or not in_active_match()then return end
+    local lf=state.FighterCtrl and state.FighterCtrl.LocalFighter
+    local isGun=is_holding_gun(lf)
+    local isMelee=not isGun and is_holding_melee(lf)
+    if not fighter_alive(lf)or(not isGun and not isMelee)then
+        state.RageTarget=nil
+        state.RageFiring=false
+        return
+    end
+    if isGun then try_auto_reload(lf,now)end
+    local target=(config.MagicBullet and valid_magic_target(state.MagicTarget)and state.MagicTarget)or get_rage_target()
+    if now<state.RageAt or not target or not target.Part then return end
+    if isGun then
+        if not can_fire_gun(lf)then return end
+        local item=lf.EquippedItem
+        local baseCd=(item and item.Info and item.Info.ShootCooldown)or .1
+        local cdMul=config.RapidFire and math.clamp((config.FireCooldownPct or 25)/100,.35,1)or 1
+        state.RageAt=now+math.max(config.RageFireDelay/1000,baseCd*cdMul,.06)
+        rage_shoot(lf,target)
+    else
+        if not can_attack_melee(lf)then return end
+        local item=lf.EquippedItem
+        local baseCd=(item and item.Info and item.Info.AttackCooldown)or .25
+        local cdMul=config.MeleeCooldownOverride and math.clamp((config.MeleeCooldownPct or 25)/100,.2,1)or 1
+        state.RageAt=now+math.max(config.RageFireDelay/1000,baseCd*cdMul,.08)
+        rage_melee(lf,target)
+    end
+end
+
 local function step_combat()
-    if not(config.SilentAim or config.Ragebot or config.Aimbot or config.Triggerbot or config.MeleeAura or config.KnifeRage or config.RapidFire or config.NoRecoil or config.AutoRematch or config.AutoPlayAgain)then
+    if not(config.SilentAim or config.Ragebot or config.Aimbot or config.Triggerbot or config.MeleeAura or config.KnifeRage or config.RapidFire or config.AutoShoot or config.AutoReload or config.HitboxExpander or config.NoRecoil or config.NoSway or config.AutoRematch or config.AutoPlayAgain or config.AutoRespawn or config.AutoVote or config.UnlockCosmetics)then
+        if next(state.HitboxOrig)then restore_hitboxes()end
         return
     end
     local cam=workspace.CurrentCamera
     local now=os.clock()
     if now-state.LastSlow>.5 then
         state.LastSlow=now
-        if config.SilentAim or config.Ragebot or config.RapidFire then
-            if not state.FighterCtrl then
-                local ps=local_player:FindFirstChild("PlayerScripts")
-                local ctrls=ps and ps:FindFirstChild("Controllers")
-                state.FighterCtrl=req_mod(ctrls and ctrls:FindFirstChild("FighterController"))
-            end
-            if state.FighterCtrl and state.FighterCtrl.LocalFighter then
-                hook_fighter(state.FighterCtrl.LocalFighter)
-            end
+        if(config.SilentAim or config.AutoShoot or config.ExtendMeleeRange)and state.FighterCtrl and state.FighterCtrl.LocalFighter then
+            hook_fighter(state.FighterCtrl.LocalFighter)
         end
+        if config.UnlockCosmetics then pcall(apply_local_cosmetics)end
         pcall(step_duel)
+        pcall(step_hitboxes)
     end
-    if config.NoRecoil then
-        if not state.CameraCtrl then
-            local ps=local_player:FindFirstChild("PlayerScripts")
-            local ctrls=ps and ps:FindFirstChild("Controllers")
-            state.CameraCtrl=req_mod(ctrls and ctrls:FindFirstChild("CameraController"))
+    local lf=state.FighterCtrl and state.FighterCtrl.LocalFighter
+    if config.AutoReload and lf then try_auto_reload(lf,now)end
+    if config.NoRecoil and state.CameraCtrl and state.CameraCtrl.ShakeCFrame~=nil then
+        state.CameraCtrl.ShakeCFrame=CFrame.identity
+    end
+    if config.NoSway then
+        if state.CameraCtrl and state.CameraCtrl._sway_spring then
+            state.CameraCtrl._sway_spring.Value=Vector2.zero
         end
-        if state.CameraCtrl and state.CameraCtrl.ShakeCFrame~=nil then
-            state.CameraCtrl.ShakeCFrame=CFrame.identity
+        local vm=lf and lf.EquippedItem and lf.EquippedItem.ViewModel
+        if vm then
+            if vm._sway_spring then vm._sway_spring.Value=Vector2.zero end
+            if vm.CurrentSwayValue~=nil then vm.CurrentSwayValue=Vector2.zero end
         end
     end
-    if config.RapidFire then
+    if config.RapidFire and config.FireCooldownPct==0 then
         local fighter=state.FighterCtrl and state.FighterCtrl.LocalFighter
-        if fighter and fighter.Items then
-            for _,item in pairs(fighter.Items)do
-                item._shoot_cooldown=0
-                item._attack_cooldown=0
-                item._is_revolver_quick_shooting=0
-                item._shoot_cooldown_no_ammo=0
-                if item.Cooldowns and item.Cooldowns.Cooldowns then
-                    for i=#item.Cooldowns.Cooldowns,1,-1 do
-                        local cd=item.Cooldowns.Cooldowns[i]
-                        if cd and cd.Name then item.Cooldowns:Clear(cd.Name)end
-                    end
+        local item=fighter and fighter.EquippedItem
+        if item then
+            item._shoot_cooldown=0
+            item._attack_cooldown=0
+            item._is_revolver_quick_shooting=0
+            item._shoot_cooldown_no_ammo=0
+            local cds=item.Cooldowns and item.Cooldowns.Cooldowns
+            if cds and #cds>0 then
+                for i=#cds,1,-1 do
+                    local cd=cds[i]
+                    if cd and cd.Name then item.Cooldowns:Clear(cd.Name)end
                 end
             end
         end
     end
-    if config.Ragebot and not state.RageFiring and os.clock()>=state.RageAt then
+    local silentInterval=state.IsMobile and .08 or .05
+    if config.SilentAim and now-state.LastSilentScan>=silentInterval then
+        state.LastSilentScan=now
+        state.SilentTarget=get_target(config.SilentAimFOV,config.WallCheck,config.SilentFOVMode)
+    elseif not config.SilentAim then
+        state.SilentTarget=nil
+    end
+    if config.AutoShoot and not(state.UI and state.UI.Window and state.UI.Window.IsOpen)and input_service:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)and now>=state.AutoAt then
         local lf=state.FighterCtrl and state.FighterCtrl.LocalFighter
-        if fighter_alive(lf)and is_holding_gun(lf)then
-            local item=lf.EquippedItem
-            local tNow=tick()
-            local busy=(not config.RapidFire and item._shoot_cooldown and tNow<item._shoot_cooldown)
-                or(item._reload_cooldown and tNow<item._reload_cooldown)
-            if not busy and type(item.IsEquipping)=="function"then
-                local okE,eq=pcall(item.IsEquipping,item)
-                if okE and eq then busy=true end
-            end
-            if not busy and type(item.Get)=="function"then
-                local okA,ammo=pcall(item.Get,item,"Ammo")
-                if okA and type(ammo)=="number"and ammo<=0 then busy=true end
-            end
-            if not busy then
-                local target=get_rage_target()
-                if target and target.Part then
-                    state.RageFiring=true
-                    state.RageAt=os.clock()+math.max(config.RageFireDelay,50)/1000
-                    task.spawn(function()
-                        pcall(lf.Input,lf,"StartShooting")
-                        task.wait(.03)
-                        if state.Alive then pcall(lf.Input,lf,"FinishShooting")end
-                        state.RageFiring=false
-                    end)
-                end
-            end
-        else
-            state.RageTarget=nil
+        if can_fire_gun(lf)then
+            state.AutoAt=now+math.max(config.RageFireDelay,80)/1000
+            fire_input(lf)
         end
-    elseif not config.MagicBullet then
-        state.RageTarget=nil
     end
+    step_ragebot(now)
     if config.Aimbot and cam then
         local holding=config.AimbotAlways or input_service:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)or input_service:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
         if holding then
-            local target=get_target(config.AimbotFOV,config.WallCheck)
+            local target=get_target(config.AimbotFOV,config.WallCheck,config.AimbotFOVMode)
             if target and target.Part then
                 local pos=target.Part.Position
                 if config.AimbotPrediction then
@@ -1506,29 +2137,24 @@ local function step_combat()
                 local lf=state.FighterCtrl and state.FighterCtrl.LocalFighter
                 if lf then
                     state.TriggerAt=os.clock()+math.max(config.TriggerbotDelay,20)/1000
-                    pcall(lf.Input,lf,"StartShooting")
+                    fire_input(lf)
                 end
             end
         end
     end
     if (config.MeleeAura or config.KnifeRage) and os.clock()>=state.MeleeAt then
         local root=local_root()
-        if root then
-            for _,pl in ipairs(players:GetPlayers())do
-                if is_enemy(pl)and pl.Character then
-                    local eroot=pl.Character:FindFirstChild("HumanoidRootPart")
-                    local ehum=pl.Character:FindFirstChildOfClass("Humanoid")
-                    if eroot and ehum and ehum.Health>0 and(eroot.Position-root.Position).Magnitude<=config.MeleeRange then
-                        state.MeleeAt=os.clock()+(config.KnifeRage and .08 or .25)
-                        if config.KnifeRage and cam then
-                            cam.CFrame=CFrame.lookAt(cam.CFrame.Position,eroot.Position)
-                        end
-                        if mouse1press and mouse1release then
-                            task.spawn(function()mouse1press()task.wait(.02)mouse1release()end)
-                        end
-                        break
-                    end
-                end
+        local lf=state.FighterCtrl and state.FighterCtrl.LocalFighter
+        if root and lf and is_holding_melee(lf) then
+            table.clear(targetPool)
+            local best,bestD=nil,config.MeleeRange
+            for _,t in ipairs(collect_targets(targetPool))do
+                local d=(t.Part.Position-root.Position).Magnitude
+                if d<=bestD then best,bestD=t,d end
+            end
+            if best then
+                state.MeleeAt=os.clock()+(config.KnifeRage and .08 or .22)
+                rage_melee(lf,best,config.MeleeRange)
             end
         end
     end
@@ -1644,11 +2270,14 @@ local function load_cosmetics()
 end
 load_cosmetics()
 
-local function on_select_cosmetic(name)
-    if not config.UnlockCosmetics or not state.EqMod or not state.CosLib or not state.PDC then return end
-    local ty,w=state.EqMod:GetCustomizingType(),state.EqMod:GetSelectedWeapon()
-    if not w or not ty or not state.CosLib.Types[ty]or not state.CosLib.Types[ty].IsWeaponCosmetic then return end
-    local owned=name=="NONE_COSMETIC"or cos_type(name)~=ty or state.OrigOwns(state.CosLib,state.PDC:Get("CosmeticInventory"),name,w)
+local function on_select_cosmetic(eqSelf,name)
+    local eq=eqSelf or state.EqMod
+    if not config.UnlockCosmetics or not eq or not state.CosLib or not state.PDC then return end
+    local okTy,ty=pcall(eq.GetCustomizingType,eq)
+    local okW,w=pcall(eq.GetSelectedWeapon,eq)
+    if not okTy or not okW or not w or not ty or not state.CosLib.Types[ty]or not state.CosLib.Types[ty].IsWeaponCosmetic then return end
+    local realInv=state.OrigPDCGet and state.OrigPDCGet(state.PDC,"CosmeticInventory")or state.PDC:Get("CosmeticInventory")
+    local owned=name=="NONE_COSMETIC"or cos_type(name)~=ty or state.OrigOwns(state.CosLib,realInv,name,w)
     state.Skins[w]=state.Skins[w]or{}
     if owned then
         state.Skins[w][ty]=nil
@@ -1667,24 +2296,57 @@ local function on_select_cosmetic(name)
     save_cosmetics()
 end
 
+local function install_vm_hook()
+    if state.VMHooked then return end
+    if not state.VMMod then
+        local ps=local_player:FindFirstChild("PlayerScripts")
+        local uiMods=ps and ps:FindFirstChild("Modules")
+        local crc=uiMods and uiMods:FindFirstChild("ClientReplicatedClasses")
+        local cf=crc and crc:FindFirstChild("ClientFighter")
+        local ci=cf and cf:FindFirstChild("ClientItem")
+        state.VMMod=req_mod(ci and ci:FindFirstChild("ClientViewModel"))
+    end
+    local vm,cl=state.VMMod,state.CosLib
+    if vm and type(vm.Get)=="function"then
+        state.VMHooked=true
+        state.OrigVMGet=vm.Get
+        vm.Get=function(self,key)
+            local v=state.OrigVMGet(self,key)
+            if(key=="Name"or key=="Wrap"or key=="Charm")and config.UnlockCosmetics and state.Alive then
+                local item=rawget(self,"ClientItem")
+                local f=item and item.ClientFighter
+                local p=f and f.Player==local_player and type(item.Name)=="string"and state.Skins[item.Name]
+                if p then
+                    if key=="Name"then
+                        local c=p.Skin and cl and cl.Cosmetics and cl.Cosmetics[p.Skin]
+                        return c and c.ItemName==item.Name and state.ItemLib and state.ItemLib.ViewModels and state.ItemLib.ViewModels[p.Skin]and p.Skin or v
+                    end
+                    local want=p[key]
+                    if want then
+                        local new=type(v)=="table"and table.clone(v)or{}
+                        new.Name=want
+                        return new
+                    end
+                end
+            end
+            return v
+        end
+    end
+end
+
 local function unlock_cosmetics(enabled)
     pcall(function()
-        if not state.CosLib then
-            local mods=replicated:FindFirstChild("Modules")
-            local ps=local_player:FindFirstChild("PlayerScripts")
-            local ctrls=ps and ps:FindFirstChild("Controllers")
-            local uiMods=ps and ps:FindFirstChild("Modules")
-            local crc=uiMods and uiMods:FindFirstChild("ClientReplicatedClasses")
-            local cf=crc and crc:FindFirstChild("ClientFighter")
-            local ci=cf and cf:FindFirstChild("ClientItem")
-            state.CosLib=req_mod(mods and mods:FindFirstChild("CosmeticLibrary"))
-            state.ItemLib=state.ItemLib or req_mod(mods and mods:FindFirstChild("ItemLibrary"))
-            state.PDC=req_mod(ctrls and ctrls:FindFirstChild("PlayerDataController"))
-            state.ECMod=req_mod(ctrls and ctrls:FindFirstChild("EmoteController"))
-            state.EqMod=req_mod(uiMods and uiMods:FindFirstChild("UserInterface")and uiMods.UserInterface:FindFirstChild("Equipment"))
-            state.VMMod=req_mod(ci and ci:FindFirstChild("ClientViewModel"))
-        end
-        local cl,pdc,eq,vm,ec=state.CosLib,state.PDC,state.EqMod,state.VMMod,state.ECMod
+        local mods=replicated:FindFirstChild("Modules")
+        local ps=local_player:FindFirstChild("PlayerScripts")
+        local ctrls=ps and ps:FindFirstChild("Controllers")
+        local uiMods=ps and ps:FindFirstChild("Modules")
+        state.CosLib=state.CosLib or req_mod(mods and mods:FindFirstChild("CosmeticLibrary"))
+        state.ItemLib=state.ItemLib or req_mod(mods and mods:FindFirstChild("ItemLibrary"))
+        state.PDC=state.PDC or req_mod(ctrls and ctrls:FindFirstChild("PlayerDataController"))
+        state.ECMod=state.ECMod or req_mod(ctrls and ctrls:FindFirstChild("EmoteController"))
+        state.EqMod=state.EqMod or req_mod(uiMods and uiMods:FindFirstChild("UserInterface")and uiMods.UserInterface:FindFirstChild("Equipment"))
+        install_vm_hook()
+        local cl,pdc,eq,ec=state.CosLib,state.PDC,state.EqMod,state.ECMod
         if cl and not state.CosmeticsDone then
             state.CosmeticsDone=true
             state.OrigOwns=cl.OwnsCosmetic
@@ -1697,78 +2359,81 @@ local function unlock_cosmetics(enabled)
                 if state.Alive and config.UnlockCosmetics and cos_type(name)then return true end
                 return state.OrigOwnsAny(self,inv,name,...)
             end
-            if eq then
-                local mt=getmetatable(eq)
-                local origSel=mt and mt.__index and mt.__index.SelectCosmetic
-                if type(origSel)=="function"then
-                    state.OrigSelectCos=origSel
-                    eq.SelectCosmetic=function(self,...)
-                        local r=table.pack(origSel(self,...))
-                        if state.Alive then pcall(on_select_cosmetic,(...))end
-                        return table.unpack(r,1,r.n)
-                    end
+        end
+        if eq and not state.OrigSelectCos then
+            local mt=getmetatable(eq)
+            local origSel=(mt and mt.__index and mt.__index.SelectCosmetic)or eq.SelectCosmetic
+            if type(origSel)=="function"then
+                state.OrigSelectCos=origSel
+                eq.SelectCosmetic=function(self,...)
+                    local r=table.pack(origSel(self,...))
+                    if state.Alive then pcall(on_select_cosmetic,self,(...))end
+                    return table.unpack(r,1,r.n)
                 end
             end
-            if vm and type(vm.Get)=="function"then
-                state.OrigVMGet=vm.Get
-                vm.Get=function(self,key)
-                    local v=self.Data[key]
-                    if(key=="Name"or key=="Wrap"or key=="Charm")and config.UnlockCosmetics and state.Alive then
-                        local item=rawget(self,"ClientItem")
-                        local f=item and item.ClientFighter
-                        local p=f and f.IsLocalPlayer and type(item.Name)=="string"and state.Skins[item.Name]
-                        if p then
-                            if key=="Name"then
-                                local c=p.Skin and cl.Cosmetics[p.Skin]
-                                return c and c.ItemName==item.Name and state.ItemLib and state.ItemLib.ViewModels[p.Skin]and p.Skin or v
-                            end
-                            local want=p[key]
-                            if want then
-                                local new=type(v)=="table"and table.clone(v)or{}
-                                new.Name=want
-                                return new
-                            end
+        end
+        if ec and not state.OrigEquipEmote then
+            local mt=getmetatable(ec)
+            local idx=mt and mt.__index
+            local origEq=idx and idx.EquipEmote
+            if type(origEq)=="function"then
+                state.OrigEquipEmote=origEq
+                ec.EquipEmote=function(self,slot,name,...)
+                    if config.UnlockCosmetics and state.Alive then
+                        local realInv=state.OrigPDCGet and state.OrigPDCGet(pdc,"CosmeticInventory")or pdc:Get("CosmeticInventory")
+                        local owned=name and state.OrigOwns(cl,realInv,name)
+                        if name and not owned then
+                            state.Emotes[slot]=name
+                            apply_local_emotes()
+                            save_cosmetics()
+                            return
+                        end
+                        if state.Emotes[slot]then
+                            state.Emotes[slot]=nil
+                            local eqT=pdc and pdc.CurrentData and pdc:Get("EquippedEmotes")
+                            if eqT and state.RealEmotes[slot]~=nil then eqT[slot]=state.RealEmotes[slot]or nil end
+                            state.RealEmotes[slot]=nil
+                            replicate_data("EquippedEmotes")
+                            save_cosmetics()
+                            if not name then return end
                         end
                     end
-                    return v
+                    return origEq(self,slot,name,...)
                 end
             end
-            if ec then
-                local mt=getmetatable(ec)
-                local idx=mt and mt.__index
-                local origEq=idx and idx.EquipEmote
-                if type(origEq)=="function"then
-                    state.OrigEquipEmote=origEq
-                    ec.EquipEmote=function(self,slot,name,...)
-                        if config.UnlockCosmetics and state.Alive then
-                            local owned=name and state.OrigOwns(cl,pdc:Get("CosmeticInventory"),name)
-                            if name and not owned then
-                                state.Emotes[slot]=name
-                                apply_local_emotes()
-                                save_cosmetics()
-                                return
-                            end
-                            if state.Emotes[slot]then
-                                state.Emotes[slot]=nil
-                                local eqT=pdc and pdc.CurrentData and pdc:Get("EquippedEmotes")
-                                if eqT and state.RealEmotes[slot]~=nil then eqT[slot]=state.RealEmotes[slot]or nil end
-                                state.RealEmotes[slot]=nil
-                                replicate_data("EquippedEmotes")
-                                save_cosmetics()
-                                if not name then return end
-                            end
-                        end
-                        return origEq(self,slot,name,...)
-                    end
-                end
-            end
-            if pdc and pdc.CurrentData then
+        end
+        if pdc and not state.CosSignalsDone then
+            local function bind_pdc()
+                if state.CosSignalsDone or not pdc.CurrentData then return end
+                state.CosSignalsDone=true
                 connect(pdc:GetDataChangedSignal("WeaponInventory"):Connect(function()
                     if state.Alive then task.defer(apply_local_cosmetics)end
                 end))
                 connect(pdc:GetDataChangedSignal("EquippedEmotes"):Connect(function()
                     if state.Alive then task.defer(apply_local_emotes)end
                 end))
+                if config.UnlockCosmetics then task.defer(unlock_cosmetics,true)end
+            end
+            if pdc.CurrentData then
+                bind_pdc()
+            elseif pdc.PlayerDataAdded then
+                connect(pdc.PlayerDataAdded:Connect(function()if state.Alive then task.defer(bind_pdc)end end))
+            end
+        end
+        if pdc and not state.OrigPDCGet and type(pdc.Get)=="function"then
+            state.OrigPDCGet=pdc.Get
+            pdc.Get=function(self,key,...)
+                local r=state.OrigPDCGet(self,key,...)
+                if key=="CosmeticInventory"and state.Alive and config.UnlockCosmetics and cl and cl.Cosmetics and type(r)=="table"then
+                    local f=state.FakeCosInv
+                    if not f then
+                        f={}
+                        for k in pairs(cl.Cosmetics)do f[k]=true end
+                        state.FakeCosInv=f
+                    end
+                    return f
+                end
+                return r
             end
         end
         if enabled then
@@ -1836,10 +2501,10 @@ local function unload()
         pcall(rawset,state.FighterCtrl,"_ReplicateControls",nil)
         if state.FighterCtrl.LocalFighter then pcall(state.FighterCtrl._ReplicateControls,state.FighterCtrl)end
     end
-    local kr,ks,krf=config.NoRecoil,config.NoSpread,config.RapidFire
-    config.NoRecoil,config.NoSpread,config.RapidFire=false,false,false
+    local kr,ks,krf,ka,kaw,kas,kmc,kdc,kem=config.NoRecoil,config.NoSpread,config.RapidFire,config.AutoShoot,config.AutomaticWeapon,config.AimSpeedOverride,config.MeleeCooldownOverride,config.DashCooldownOverride,config.ExtendMeleeRange
+    config.NoRecoil,config.NoSpread,config.RapidFire,config.AutoShoot,config.AutomaticWeapon,config.AimSpeedOverride,config.MeleeCooldownOverride,config.DashCooldownOverride,config.ExtendMeleeRange=false,false,false,false,false,false,false,false,false
     pcall(apply_gun_mods)
-    config.NoRecoil,config.NoSpread,config.RapidFire=kr,ks,krf
+    config.NoRecoil,config.NoSpread,config.RapidFire,config.AutoShoot,config.AutomaticWeapon,config.AimSpeedOverride,config.MeleeCooldownOverride,config.DashCooldownOverride,config.ExtendMeleeRange=kr,ks,krf,ka,kaw,kas,kmc,kdc,kem
     pcall(update_server_vis,nil)
     if state.CosLib and state.OrigOwns then
         state.CosLib.OwnsCosmetic=state.OrigOwns
@@ -1848,6 +2513,7 @@ local function unload()
     if state.EqMod and state.OrigSelectCos then pcall(rawset,state.EqMod,"SelectCosmetic",nil)end
     if state.VMMod and state.OrigVMGet then state.VMMod.Get=state.OrigVMGet end
     if state.ECMod and state.OrigEquipEmote then pcall(rawset,state.ECMod,"EquipEmote",nil)end
+    if state.PDC and state.OrigPDCGet then state.PDC.Get=state.OrigPDCGet end
     pcall(restore_local_cosmetics)
     pcall(restore_local_emotes)
     if state.FlyBV then state.FlyBV:Destroy()end
@@ -1855,6 +2521,7 @@ local function unload()
     pcall(function()network_client:SetOutgoingKBPSLimit(0)end)
     if state.FOVBound then state.FOVBound=false pcall(function()run_service:UnbindFromRenderStep("AxisRivalsFOV")end)end
     pcall(restore_vm_chams)
+    pcall(restore_hitboxes)
     if state.LightOrig then
         pcall(function()
             lighting.Brightness=state.LightOrig.Brightness lighting.Ambient=state.LightOrig.Ambient
@@ -1884,8 +2551,9 @@ env.AxisRivalsCleanup=unload
 
 local function set_config(key,value)
     config[key]=value
-    if (key=="SilentAim"or key=="Ragebot"or key=="BulletTracers"or key=="MagicBullet"or key=="BulletManipulation")and value then task.spawn(install_silent_aim)end
-    if key=="NoRecoil"or key=="NoSpread"or key=="RapidFire"then pcall(apply_gun_mods)end
+    if (key=="SilentAim"or key=="BulletTracers"or key=="BulletManipulation"or key=="ExtendMeleeRange")and value then task.spawn(install_silent_aim)end
+    if key=="HitboxExpander"and not value then pcall(restore_hitboxes)end
+    if key=="NoRecoil"or key=="RecoilReduction"or key=="NoSpread"or key=="RapidFire"or key=="FireCooldownPct"or key=="AutomaticWeapon"or key=="AimSpeedOverride"or key=="AimSpeedPct"or key=="MeleeCooldownOverride"or key=="MeleeCooldownPct"or key=="DashCooldownOverride"or key=="DashCooldownPct"or key=="ExtendMeleeRange"or key=="MeleeRangeOverride"or key=="AutoShoot"then pcall(apply_gun_mods)end
     if key=="ServerVisualizer"and not value then pcall(update_server_vis,nil)end
     if key=="AntiFlash"and value then install_antiflash()end
     if key=="UnlockCosmetics"then unlock_cosmetics(value)end
@@ -1895,11 +2563,12 @@ local function set_config(key,value)
     if key=="Fullbright"or key=="NoShadows"or key=="WorldTint"or key=="WorldTintColor"or key=="CustomFog"or key=="FogColor"or key=="FogStart"or key=="FogEnd"or key=="NoFog"or key=="CustomTime"or key=="TimeOfDay"then pcall(apply_world_visuals)end
     if key=="CustomSky"or key=="SkyPreset"then pcall(apply_sky)end
     if key=="Rain"or key=="RainColor"or key=="RainIntensity"then pcall(apply_rain)end
-    if key=="GunChams"or key=="HandChams"or key=="GunChamsMaterial"or key=="HandChamsMaterial"then pcall(apply_vm_chams)end
+    if key=="GunChams"or key=="HandChams"or key=="GunChamsMaterial"or key=="HandChamsMaterial"or key=="NoMuzzleFlash"then pcall(apply_vm_chams)end
 end
 
 if not game:IsLoaded()then game.Loaded:Wait()end
 if config.AntiFlash then task.defer(install_antiflash)end
+task.spawn(init_modules)
 
 local okUI,ui=pcall(function()
     return assert(loadstring(Sources.UI))()({Config=config,State=state,Set=set_config,Unload=unload,ClaimRewards=claim_rewards,Connect=connect})
