@@ -6,7 +6,8 @@ local lighting=game:GetService("Lighting")
 local debris=game:GetService("Debris")
 local network_client=game:GetService("NetworkClient")
 local http_service=game:GetService("HttpService")
-local local_player=players.LocalPlayer
+if not game:IsLoaded()then game.Loaded:Wait()end
+local local_player=players.LocalPlayer or players.PlayerAdded:Wait()
 
 local function get_env()
     return (type(getgenv)=="function"and getgenv())or _G
@@ -36,11 +37,11 @@ local function run_early_bypass()
             if ok and type(conns)=="table"then
                 for _,c in ipairs(conns)do
                     local fn=c.Function
-                    if type(fn)=="function"then
+                    if type(fn)=="function"and(type(iscclosure)~="function"or not iscclosure(fn))then
                         local hit=false
                         local okS,src=pcall(debug.info,fn,"s")
                         if okS and is_ac_source(src)then hit=true end
-                        if not hit and type(getfenv)=="function"then
+                        if not hit and not input_service.TouchEnabled and type(getfenv)=="function"then
                             local okE,envT=pcall(getfenv,fn)
                             local scr=okE and type(envT)=="table"and rawget(envT,"script")
                             if scr and(scr==ls3 or scr==mc or scr.Name=="LocalScript3"or scr.Name=="MiscellaneousController")then hit=true end
@@ -53,7 +54,6 @@ local function run_early_bypass()
     end
 end
 pcall(run_early_bypass)
-task.wait()
 
 local TP_PAYLOAD=[==[
 if not game:IsLoaded()then game.Loaded:Wait()end
@@ -64,7 +64,6 @@ local pg=lp:WaitForChild("PlayerGui",15)
 local lt=game:GetService("Lighting")
 local t0=os.clock()
 while pg and(pg:FindFirstChild("LoadingScreen")or lt:FindFirstChild("LoadingScreen"))and os.clock()-t0<15 do task.wait(.25)end
-if os.clock()-t0>1 then task.wait(1)end
 local e=(type(getgenv)=="function"and getgenv())or _G
 if e.AxisRivalsQueuedRanJob==game.JobId then return end
 e.AxisRivalsQueuedRanJob=game.JobId
@@ -96,16 +95,26 @@ return function(context)
     local runService=game:GetService("RunService")
     local mouseBehavior=input.MouseBehavior
     local mouseIcon=input.MouseIconEnabled
-    local uiParent=(gethui and gethui())or game:GetService("CoreGui")
+    local okH,hui=pcall(function()return gethui and gethui()end)
+    local uiParent=(okH and hui)or game:GetService("CoreGui")
     library.Holder.Instance.Parent=uiParent
     library.UnusedHolder.Instance.Parent=uiParent
-    local logo=library.Folders.Assets.."/axis-logo.png"
-    local hasLogo=isfile and isfile(logo)
-    if not hasLogo and isfile and writefile then
-        task.spawn(function()pcall(function()writefile(logo,game:HttpGet("https://raw.githubusercontent.com/lofaif1234/axisui/main/assets/axis-logo.png"))end)end)
+    local logoAsset=""
+    if not input.TouchEnabled and getcustomasset and isfile and writefile then
+        local logo=library.Folders.Assets.."/axis-logo.png"
+        local hasLogo=isfile(logo)
+        if not hasLogo then
+            task.spawn(function()pcall(function()
+                local raw=game:HttpGet("https://raw.githubusercontent.com/lofaif1234/axisui/main/assets/axis-logo.png")
+                if type(raw)=="string"and #raw>100 then writefile(logo,raw)end
+            end)end)
+        else
+            local okA,a=pcall(getcustomasset,logo)
+            if okA and type(a)=="string"then logoAsset=a end
+        end
     end
     library.MenuKeybind=tostring(Enum.KeyCode.RightShift)
-    local window=library:Window({Name="",SubName="",Logo=(getcustomasset and hasLogo)and getcustomasset(logo)or "",Wordmark=true})
+    local window=library:Window({Name="",SubName="",Logo=logoAsset,Wordmark=true})
     local previousBehavior=mouseBehavior
     local previousIcon=mouseIcon
     local function syncMouse()
@@ -163,9 +172,10 @@ return function(context)
         local control=section:Slider({Name=name,Flag="AR_"..key,Default=config[key],Min=minimum,Max=maximum,Decimals=step or 1,Callback=function(value)context.Set(key,value)end})
         controls[key]=control
     end
-    local function dropdown(section,key,name,items)
-        local control=section:Dropdown({Name=name,Flag="AR_"..key,Default=config[key],Items=items,Callback=function(value)context.Set(key,value)end})
+    local function dropdown(section,key,name,items,multi)
+        local control=section:Dropdown({Name=name,Flag="AR_"..key,Default=config[key],Multi=multi or false,Items=items,Callback=function(value)context.Set(key,value)end})
         controls[key]=control
+        return control
     end
 
     local combat=window:Page({Name="Combat",Icon="134242818164054"})
@@ -313,6 +323,21 @@ return function(context)
     toggle(extra,"AutoPlayAgain","Auto play again")
     toggle(extra,"AutoRespawn","Auto respawn")
     toggle(extra,"AutoVote","Auto map vote")
+    local mapList={}
+    pcall(function()
+        local mods=game:GetService("ReplicatedStorage"):FindFirstChild("Modules")
+        local dl=mods and mods:FindFirstChild("DuelLibrary")and require(mods.DuelLibrary)
+        if dl and type(dl.Maps)=="table"then
+            for k,v in pairs(dl.Maps)do
+                if type(k)=="string"and type(v)=="table"and not v.Hidden and not k:find("Legacy",1,true)and k~="Shooting Range"and k~="Boss Arena"then
+                    mapList[#mapList+1]=k
+                end
+            end
+            table.sort(mapList)
+        end
+    end)
+    if #mapList==0 then mapList={"Arena","Backrooms","Bridge","Construction","Crossroads","Docks","Graveyard","Onyx","Playground","Splash","Station","Studio"}end
+    dropdown(extra,"AutoVoteMaps","Map options",mapList,true)
     dropdown(extra,"SpoofDevice","Device spoofer",{"Off","PC","Mobile","Console","VR"})
     extra:Button({Name="Claim free rewards",Callback=function()context.ClaimRewards()end})
 
@@ -495,7 +520,7 @@ local config={
     MobileActions=true,MobileActionScale=1,MobileActionX=82,MobileActionY=16,
     MobileSlot1="Silent aim",MobileSlot2="Aimbot",MobileSlot3="Speed boost",MobileSlot4="Third person",
     AntiFlash=true,UnlockCosmetics=false,
-    AutoRematch=false,AutoPlayAgain=false,AutoRespawn=false,AutoVote=false,SpoofDevice="Off",
+    AutoRematch=false,AutoPlayAgain=false,AutoRespawn=false,AutoVote=false,AutoVoteMaps={},SpoofDevice="Off",
 }
 
 local state={
@@ -1935,14 +1960,37 @@ local function step_duel()
     local d=state.DuelCtrl and state.DuelCtrl.CurrentObject
     if not d then return end
     if config.AutoVote and not state.VotedDuels[d]and duels and duels:FindFirstChild("Vote")then
-        state.VotedDuels[d]=true
-        pcall(function()duels.Vote:FireServer("Random")end)
+        local okT,vType=pcall(d.Get,d,"VoteOptionsType")
+        if not okT or vType=="Maps"or vType==nil then
+            local picked
+            local okO,opts=pcall(d.Get,d,"VoteOptions")
+            local wanted={}
+            if type(config.AutoVoteMaps)=="table"then
+                for _,m in ipairs(config.AutoVoteMaps)do wanted[m]=true end
+            end
+            if okO and type(opts)=="table"and next(wanted)~=nil then
+                for _,opt in ipairs(opts)do
+                    local name=type(opt)=="table"and opt.Name or(type(opt)=="string"and opt)
+                    if name and wanted[name]then picked=name break end
+                end
+            end
+            if picked or next(wanted)==nil or(okO and type(opts)=="table"and #opts>0)then
+                state.VotedDuels[d]=true
+                pcall(function()duels.Vote:FireServer(picked or"Random")end)
+            end
+        end
     end
     if not(config.AutoRematch or config.AutoPlayAgain)or state.HandledDuels[d]then return end
-    local ok,avail=pcall(d.Get,d,"RematchAvailable")
-    if not ok or avail==nil then return end
+    local okS,st=pcall(d.Get,d,"Status")
+    local isOver=okS and st=="GameOver"
+    if not isOver and d.DuelInterface and d.DuelInterface.FinalResults and type(d.DuelInterface.FinalResults.IsActive)=="function"then
+        local okA,act=pcall(d.DuelInterface.FinalResults.IsActive,d.DuelInterface.FinalResults)
+        isOver=okA and act==true
+    end
+    if not isOver then return end
     state.HandledDuels[d]=true
-    if config.AutoRematch and duels and duels:FindFirstChild("Rematch")then
+    local ok,avail=pcall(d.Get,d,"RematchAvailable")
+    if config.AutoRematch and ok and avail==true and duels and duels:FindFirstChild("Rematch")then
         pcall(function()duels.Rematch:FireServer()end)
     end
     if config.AutoPlayAgain and rems and rems:FindFirstChild("Matchmaking")and rems.Matchmaking:FindFirstChild("PlayAgain")then
