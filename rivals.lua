@@ -16,45 +16,6 @@ end
 local env=get_env()
 if env.AxisRivalsCleanup then pcall(env.AxisRivalsCleanup)end
 
-local function is_ac_source(s)
-    return type(s)=="string"and(s:find("LocalScript3",1,true)or s:find("MiscellaneousController",1,true))~=nil
-end
-
-local function run_early_bypass()
-    local okRF,rf=pcall(game.GetService,game,"ReplicatedFirst")
-    local ls3=okRF and rf and rf:FindFirstChild("LocalScript3")
-    local ps=local_player and local_player:FindFirstChild("PlayerScripts")
-    local ctrls=ps and ps:FindFirstChild("Controllers")
-    local mc=ctrls and ctrls:FindFirstChild("MiscellaneousController")
-    if type(getconnections)=="function"then
-        local sigs={}
-        local okSC,sc=pcall(game.GetService,game,"ScriptContext")
-        if okSC and sc and sc.Error then sigs[#sigs+1]=sc.Error end
-        local okLS,ls=pcall(game.GetService,game,"LogService")
-        if okLS and ls and ls.MessageOut then sigs[#sigs+1]=ls.MessageOut end
-        for _,sig in ipairs(sigs)do
-            local ok,conns=pcall(getconnections,sig)
-            if ok and type(conns)=="table"then
-                for _,c in ipairs(conns)do
-                    local fn=c.Function
-                    if type(fn)=="function"and(type(iscclosure)~="function"or not iscclosure(fn))then
-                        local hit=false
-                        local okS,src=pcall(debug.info,fn,"s")
-                        if okS and is_ac_source(src)then hit=true end
-                        if not hit and not input_service.TouchEnabled and type(getfenv)=="function"then
-                            local okE,envT=pcall(getfenv,fn)
-                            local scr=okE and type(envT)=="table"and rawget(envT,"script")
-                            if scr and(scr==ls3 or scr==mc or scr.Name=="LocalScript3"or scr.Name=="MiscellaneousController")then hit=true end
-                        end
-                        if hit then pcall(function()if c.Disable then c:Disable()else c:Disconnect()end end)end
-                    end
-                end
-            end
-        end
-    end
-end
-pcall(run_early_bypass)
-
 local TP_PAYLOAD=[==[
 if not game:IsLoaded()then game.Loaded:Wait()end
 if game.GameId~=6035872082 then return end
@@ -956,7 +917,13 @@ local function hook_fighter(lf)
                     local d=(t.Part.Position-myRoot.Position).Magnitude
                     if d<=bestD then best,bestD=t,d end
                 end
-                if best then task.defer(rage_melee,self,best,config.MeleeRangeOverride)end
+                if best and can_attack_melee(self)then
+                    if rage_melee(self,best,config.MeleeRangeOverride)then
+                        local it=self.EquippedItem
+                        if it then it._shoot_cooldown=tick()+.35 end
+                        return true
+                    end
+                end
             end
         end
         if state.Alive and action=="StartShooting"and(config.SilentAim or config.BulletTracers)and is_holding_gun(self)then
@@ -1095,8 +1062,8 @@ local function rage_shoot(lf,target)
     end
     if(targetPos-originPos).Magnitude<.05 then return false end
     local hitPos,objPos=get_surface_obj_pos(originPos,hitPart,targetPos)
-    local originCF=CFrame.lookAt(originPos,hitPos)
-    local hitCF=CFrame.new(hitPos)
+    local originCF=rangeOverride and(CFrame.new(hitPos)*CFrame.fromOrientation(-1.5707963267948966,0,0))or CFrame.lookAt(originPos,hitPos)
+    local hitCF=rangeOverride and originCF or CFrame.new(hitPos)
     local inner={
         ["\0"]=encode_cf(originCF),
         ["\1"]=encode_cf(hitCF),
@@ -1147,8 +1114,8 @@ local function rage_melee(lf,target,rangeOverride)
         return false
     end
     local hitPos,objPos=get_surface_obj_pos(originPos,hitPart,targetPos)
-    local originCF=CFrame.lookAt(originPos,hitPos)
-    local hitCF=CFrame.new(hitPos)
+    local originCF=rangeOverride and(CFrame.new(hitPos)*CFrame.fromOrientation(-1.5707963267948966,0,0))or CFrame.lookAt(originPos,hitPos)
+    local hitCF=rangeOverride and originCF or CFrame.new(hitPos)
     local payload={
         ["\1"]={
             ["\0"]=encode_cf(originCF),
@@ -1175,9 +1142,13 @@ local function try_auto_reload(lf,now)
 end
 
 local function init_modules()
+    local pg=local_player:FindFirstChild("PlayerGui")
+    local t0=os.clock()
+    while state.Alive and((pg and pg:FindFirstChild("LoadingScreen"))or lighting:FindFirstChild("LoadingScreen"))and os.clock()-t0<15 do task.wait(.25)end
+    if not state.Alive then return end
     local mods=replicated:FindFirstChild("Modules")
-    local ps=local_player:FindFirstChild("PlayerScripts")
-    local ctrls=ps and ps:FindFirstChild("Controllers")
+    local ps=local_player:WaitForChild("PlayerScripts",10)
+    local ctrls=ps and ps:WaitForChild("Controllers",10)
     if mods then
         state.UtilMod=state.UtilMod or req_mod(mods:FindFirstChild("Utility"))
         state.ItemLib=state.ItemLib or req_mod(mods:FindFirstChild("ItemLibrary"))
@@ -2615,6 +2586,11 @@ local function set_config(key,value)
 end
 
 if not game:IsLoaded()then game.Loaded:Wait()end
+do
+    local pg=local_player:FindFirstChild("PlayerGui")
+    local t0=os.clock()
+    while((pg and pg:FindFirstChild("LoadingScreen"))or lighting:FindFirstChild("LoadingScreen"))and os.clock()-t0<15 do task.wait(.25)end
+end
 if config.AntiFlash then task.defer(install_antiflash)end
 task.spawn(init_modules)
 
